@@ -610,7 +610,6 @@ struct Lower<'a> {
     data_phis: Vec<(V, usize, usize)>,
     read_phis: HashSet<Value>,
     params: HashMap<Value, (usize, u32)>,
-    user_data: Option<V>,
     user_reads: BTreeMap<u32, UserData>,
     half_views: std::collections::BTreeSet<(u8, u32)>,
     halves_only: std::collections::BTreeSet<(u8, u32)>,
@@ -2647,7 +2646,6 @@ impl<'a> Lower<'a> {
                 HashSet::new()
             },
             params: x.res.params.iter().map(|&(v, p, d)| (v, (p, d))).collect(),
-            user_data: None,
             user_reads: BTreeMap::new(),
             half_views: Default::default(),
             halves_only: Default::default(),
@@ -4075,7 +4073,7 @@ impl<'a> Lower<'a> {
                 dword,
             },
         );
-        Val::I32(self.user_at(index))
+        Val::I32(self.s.user_word(index))
     }
 
     /// The user-data index that is dword 0 of the host's user data: 0, or
@@ -4141,31 +4139,7 @@ impl<'a> Lower<'a> {
                 index
             }
         };
-        self.user_at(index)
-    }
-
-    /// User-data dword `index`, loaded in the entry block.
-    fn user_at(&mut self, index: u32) -> V {
-        self.s.user_data = self.s.user_data.max(index + 1);
-        let h = match self.user_data {
-            Some(h) => h,
-            None => {
-                let h = self.s.user_data_handle();
-                self.user_data = Some(h);
-                h
-            }
-        };
-        let entry = self.s.entry;
-        let row = self.s.m.i32(index / 4);
-        let r = self.s.op(
-            entry,
-            "cbufferLoadLegacy.i32",
-            Attr::ReadOnly,
-            self.s.t.cbuf_ret,
-            59,
-            &[h, row],
-        );
-        self.s.m.extract(entry, r, index % 4)
+        self.s.user_word(index)
     }
 
     /// Whether some instruction reads `v` as a number (or may, through a
