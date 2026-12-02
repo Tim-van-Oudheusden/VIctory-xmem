@@ -4733,6 +4733,13 @@ impl<'a> Lower<'a> {
             139,
             &[directory, at, iu, both, align],
         );
+        // The directory shaders read is the host's own copy on the card,
+        // which only the host's copies ahead of a submission change: an
+        // entry reads the same all through a dispatch, whatever the program
+        // stores (the note below, for one, which else parts every access
+        // from the one before it). So the entry of an address looked up
+        // before serves again.
+        self.s.m.mark_pure(entry);
         let (copy, start) = (self.s.m.extract(c, entry, 0), self.s.m.extract(c, entry, 1));
         let (number, start) = (self.as_int(copy), self.as_int(start));
         let mask = k(self, !MEMORY_READ_ONLY);
@@ -12048,6 +12055,7 @@ impl<'a> Lower<'a> {
             139,
             &[h, at, u, mask, al],
         );
+        self.s.m.mark_pure(r);
         [0, 1, 2, 3].map(|n| {
             let x = self.s.m.extract(c, r, n);
             self.as_int(x)
