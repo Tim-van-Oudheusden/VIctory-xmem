@@ -4742,13 +4742,14 @@ impl<'a> Lower<'a> {
         self.s.m.mark_pure(entry);
         let (copy, start) = (self.s.m.extract(c, entry, 0), self.s.m.extract(c, entry, 1));
         let (number, start) = (self.as_int(copy), self.as_int(start));
-        let mask = k(self, !MEMORY_READ_ONLY);
-        let copy = self.s.m.bin(c, Bin::And, number, mask);
         // A page without a copy: its number, at a place by the number. In a
         // branch: the notes lie in the PC's memory, and a store there with
         // every node of every ray would be most of what a trace does.
         let zero = k(self, 0);
-        let mut missing = self.s.m.cmp(c, pred::EQ, copy, zero);
+        // The host encodes a bound slot as n + 1 even when it sets the
+        // read-only bit. Only an unbound entry has a zero first dword.
+        let empty = self.s.m.cmp(c, pred::EQ, number, zero);
+        let mut missing = empty;
         if let Some(g) = guard {
             missing = self.s.m.bin(c, Bin::And, missing, g);
         }
@@ -4781,12 +4782,15 @@ impl<'a> Lower<'a> {
         }
         self.end_guarded(noting, &[]);
         let c = self.cur;
-        self.page_there = Some(self.s.m.cmp(c, pred::NE, copy, zero));
+        let yes = self.s.m.bool(true);
+        self.page_there = Some(self.s.m.bin(c, Bin::Xor, empty, yes));
         let copy = if store {
-            let closed = self.s.m.cmp(c, pred::SLT, number, zero);
-            self.s.m.select(c, closed, zero, copy)
+            // The read-only bit is the sign bit. IMax selects the null
+            // slot for those pages and leaves every writable slot intact.
+            self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 37, &[number, zero])
         } else {
-            copy
+            let mask = k(self, !MEMORY_READ_ONLY);
+            self.s.m.bin(c, Bin::And, number, mask)
         };
         let base = self.host_word(RootType::Other(USER_MEMORY_BASE), 0, 0);
         let slot = self.s.m.bin(c, Bin::Add, base, copy);
