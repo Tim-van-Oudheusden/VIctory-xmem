@@ -2062,7 +2062,13 @@ mod tests {
         for mask in [0, 1, 3, 15] {
             for _ in 0..128 {
                 let all: Vec<_> = (0..256)
-                    .filter_map(|page| (next() & mask == 0).then(|| (page, next() | 1)))
+                    .filter_map(|page| {
+                        if next() & mask == 0 {
+                            Some((page, next() | 1))
+                        } else {
+                            None
+                        }
+                    })
                     .collect();
                 let mut left = all.as_slice();
                 for page in (0..256).filter(|_| next() & mask == 0) {
