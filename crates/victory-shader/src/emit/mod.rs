@@ -2375,8 +2375,11 @@ mod tests {
                 taken[32..].iter().all(|&n| n == 0),
                 "{label}: pixels per lane number {taken:?}"
             );
-            // (Waves need not all be full, but nearly are.)
-            let (least, most) = (taken[..32].iter().min(), taken[..32].iter().max());
+            // (Waves need not all be full, but nearly are. A host wave of
+            // fewer lanes than the console's, as WARP's of 4, has its own
+            // numbers alone.)
+            let lanes = taken.iter().rposition(|&n| n != 0).map_or(0, |n| n + 1);
+            let (least, most) = (taken[..lanes].iter().min(), taken[..lanes].iter().max());
             assert!(
                 *least.unwrap() * 2 > *most.unwrap(),
                 "{label}: pixels per lane number {taken:?}"
@@ -2481,7 +2484,10 @@ mod tests {
                     let same = t[1] == 0.0;
                     // (No console wave is full in host waves of fewer lanes.)
                     let full = lanes >= 32 && t[2] as u32 == lanes;
-                    *if same { &mut uniform } else { &mut mixed } += 1;
+                    // (Nor need a wave of a few lanes ever hold two values.)
+                    if lanes >= 32 {
+                        *if same { &mut uniform } else { &mut mixed } += 1;
+                    }
                     for (n, (what, _, want)) in compares.iter().rev().enumerate() {
                         let got = t[0] as u32 >> n & 1 != 0;
                         assert!(
