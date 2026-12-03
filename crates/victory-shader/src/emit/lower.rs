@@ -3476,9 +3476,12 @@ impl<'a> Lower<'a> {
             }
             let mut i = 0;
             while i < p.blocks[b].insts.len() {
-                if super::cluster_guest_loads() && self.try_guest_load_pair(b, i) {
-                    i += 2;
-                    continue;
+                if super::cluster_guest_loads() {
+                    let grouped = self.try_guest_load_cluster(b, i);
+                    if grouped != 0 {
+                        i += grouped;
+                        continue;
+                    }
                 }
                 self.inst(b, i)?;
                 if let Some(end) = self
@@ -4938,14 +4941,15 @@ impl<'a> Lower<'a> {
         Some((h, byte))
     }
 
-    /// Fuse two adjacent guest loads with one guard and one proven page.
-    /// Keep a fault write per original access. Tagged probes use the
-    /// original path so each observation retains its instruction identity.
-    fn try_guest_load_pair(&mut self, b: usize, i: usize) -> bool {
+    /// Share a directory lookup across consecutive, statically same-page
+    /// loads. Recognition reads existing state only. Tagged loads and
+    /// guards not already available in this block use ordinary lowering.
+    fn try_guest_load_cluster(&mut self, b: usize, i: usize) -> usize {
+        const MOST: usize = 8;
         if self.s.pixel || self.sick || self.loop_probe || self.fault_tag.is_some()
             || crate::spill::is_spilled(self.x.native) || self.idx.sections.contains_key(&b)
         {
-            return false;
+            return 0;
         }
         let insts = &self.x.p.blocks[b].insts;
         let info = |i| {
@@ -4974,60 +4978,100 @@ impl<'a> Lower<'a> {
             if cache != Default::default() || dst.checked_add(n - 1).is_none() {
                 return None;
             }
-            Some(([inst.read(Reg::V(src))?, inst.read(Reg::V(src + 1))?],
+            Some(([inst.read(Reg::V(src))?, inst.read(Reg::V(src.checked_add(1)?))?],
                   i32::from(offset), dst, n))
         };
-        let (Some((base, offset, dst0, n0)), Some((next, end, dst1, n1))) = (info(i), info(i + 1)) else {
-            return false;
+        let Some((base, offset, ..)) = info(i) else {
+            return 0;
         };
-        if base != next || end != offset + 4 * i32::from(n0)
-            || self.x.st.guards[b][i] != self.x.st.guards[b][i + 1]
-            // Avoid an older destination read under the second guard.
-            || (u16::from(dst0)..u16::from(dst0) + u16::from(n0))
-                .any(|r| (u16::from(dst1)..u16::from(dst1) + u16::from(n1)).contains(&r))
-        {
-            return false;
+        let (Some(&Val::I32(lo)), Some(&Val::I32(hi))) =
+            (self.vals.get(&base[0]), self.vals.get(&base[1]))
+        else {
+            return 0;
+        };
+        let mask = self.x.st.guards[b][i];
+        if mask.is_some_and(|mask| {
+            mask != Bool::TRUE && mask != Bool::FALSE && !self.bools.contains_key(&(self.cur, mask))
+        }) {
+            return 0;
         }
+        let (bits, residue) = self.s.m.low_bits_of(lo, 8);
+        let mut loads = [(0, 0, 0); MOST];
+        let mut count = 0;
+        let mut end = offset;
+        let mut written = [false; 256];
+        for j in i..i + MOST {
+            let Some((next, start, dst, width)) = info(j) else {
+                break;
+            };
+            let next_end = start + 4 * i32::from(width);
+            let span = next_end - offset;
+            let destinations = usize::from(dst)..usize::from(dst) + usize::from(width);
+            if next != base || self.x.st.guards[b][j] != mask || start < end
+                || (start - offset) % 4 != 0 || span > 256
+                || !one_guest_page(bits, residue, offset, span as u32 / 4)
+                || written[destinations.clone()].iter().any(|&v| v)
+            {
+                break;
+            }
+            written[destinations].fill(true);
+            loads[count] = ((start - offset) as u32 / 4, dst, width);
+            count += 1;
+            end = next_end;
+        }
+        if count < 2 {
+            return 0;
+        }
+
+        // Every possible refusal is above this point. Only already
+        // lowered values and a cached or constant guard are used below.
         self.local_ok = false;
         self.mask_ok = self.mask_data == MaskData::Console;
-        let (Ok(lo), Ok(hi)) = (self.i32_of(base[0]), self.i32_of(base[1])) else {
-            return false;
-        };
-        let total = n0 + n1;
-        let (bits, residue) = self.s.m.low_bits_of(lo, 8);
-        if !one_guest_page(bits, residue, offset, u32::from(total)) {
-            return false;
-        }
-        let Ok(guard) = self.memory_guard(b, i) else {
-            return false;
-        };
-        self.root_copy = None;
-        let (lo, hi) = self.address_plus(lo, hi, offset);
-        let (handle, start) = self.memory_view(lo, hi, guard, false, true, 2);
-        let c = self.cur;
-        let (undef, align) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
-        for first in (0..total).step_by(4) {
-            let width = (total - first).min(4);
-            let add = self.s.m.i32(4 * u32::from(first));
-            let byte = self.s.m.bin(c, Bin::Add, start, add);
-            let mask = self.s.m.i8((1u8 << width) - 1);
-            let value = self.s.op(
-                c, "rawBufferLoad.f32", Attr::ReadOnly, self.s.t.res_ret, 139,
-                &[handle, byte, undef, mask, align],
-            );
-            for k in 0..width {
-                let x = self.s.m.extract(c, value, u32::from(k));
-                let x = self.as_int(x);
-                let at = first + k;
-                let (inst, dst) = if at < n0 {
-                    (&insts[i], dst0 + at)
-                } else {
-                    (&insts[i + 1], dst1 + (at - n0))
-                };
-                self.write(inst, Reg::V(dst), x, guard);
+        for value in base {
+            if self.phi_at.contains_key(&value) {
+                self.read_phis.insert(value);
             }
         }
-        true
+        let guard = self.memory_guard(b, i).expect("a proven cluster guard");
+        self.root_copy = None;
+        let (lo, hi) = self.address_plus(lo, hi, offset);
+        let (handle, start) = self.memory_view(lo, hi, guard, false, true, count);
+        let c = self.cur;
+        let (undef, align) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
+        let loads = &loads[..count];
+        let mut first = 0;
+        while first < count {
+            let run_start = loads[first].0;
+            let mut run_end = run_start + u32::from(loads[first].2);
+            let mut end = first + 1;
+            while end < count && loads[end].0 == run_end {
+                run_end += u32::from(loads[end].2);
+                end += 1;
+            }
+            let mut load = first;
+            for at in (run_start..run_end).step_by(4) {
+                let width = (run_end - at).min(4);
+                let add = self.s.m.i32(4 * at);
+                let byte = self.s.m.bin(c, Bin::Add, start, add);
+                let mask = self.s.m.i8((1u8 << width) - 1);
+                let value = self.s.op(
+                    c, "rawBufferLoad.f32", Attr::ReadOnly, self.s.t.res_ret, 139,
+                    &[handle, byte, undef, mask, align],
+                );
+                for k in 0..width {
+                    let word = at + k;
+                    if word == loads[load].0 + u32::from(loads[load].2) {
+                        load += 1;
+                    }
+                    let (offset, dst, _) = loads[load];
+                    let x = self.s.m.extract(c, value, k);
+                    let x = self.as_int(x);
+                    self.write(&insts[i + load], Reg::V(dst + (word - offset) as u8), x, guard);
+                }
+            }
+            first = end;
+        }
+        count
     }
 
     /// `global_load_*`, `global_store_*` and `global_atomic_*` on title
@@ -19232,22 +19276,21 @@ mod tests {
     const S_ENDPGM: u32 = 0xBF81_0000;
 
     #[test]
-    fn guest_load_pairs_share_a_handle_only_for_a_proven_page() {
+    fn guest_load_clusters_share_a_handle_only_for_proven_ranges() {
         use crate::resource::{Address, MEMORY, Resources};
         use crate::emit::TEST_CLUSTER_GUEST_LOADS;
-        let counts = |low: u32, offset: u32| {
-            let code = [
-                0x7E04_02FF, low, // v_mov_b32 v2, literal
-                0x7E06_0284,      // v_mov_b32 v3, 4
-                0xDC30_8000, 0x007D_0002, // global_load_dword v0, v[2:3], off
-                0xDC30_8000 | offset, 0x017D_0002, // global_load_dword v1, v[2:3], off offset
-                S_ENDPGM,
-            ].into_iter().flat_map(u32::to_le_bytes).collect();
+        let counts = |low: u32, loads: &[(u32, u32)]| {
+            let mut words = vec![0x7E04_02FFu32, low, 0x7E06_0284];
+            for &(dst, offset) in loads {
+                words.extend([0xDC30_8000 | offset, (dst << 24) | 0x007D_0002]);
+            }
+            words.push(S_ENDPGM);
+            let code = words.into_iter().flat_map(u32::to_le_bytes).collect();
             let native = NativeProgram {
-                stage: HwStage::Cs, wave64: false, vgprs: 8, layout: vec![], used: vec![],
+                stage: HwStage::Cs, wave64: false, vgprs: 16, layout: vec![], used: vec![],
                 io: StageIo::Cs(ComputeIo { rsrc2: 0, threads: [1, 1, 1] }), code,
             };
-            let p = ir::build(&native.code, false, 8).unwrap();
+            let p = ir::build(&native.code, false, 16).unwrap();
             let st = structure::structure(&p).unwrap();
             let io = io::raise(&p, &native).unwrap();
             let mut res = Resources::default();
@@ -19258,7 +19301,7 @@ mod tests {
                     }
                 }
             }
-            assert_eq!(res.scalar.len(), 2);
+            assert_eq!(res.scalar.len(), loads.len());
             [false, true].map(|enabled| {
                 TEST_CLUSTER_GUEST_LOADS.set(Some(enabled));
                 let lowered = lower(&Parts {
@@ -19266,12 +19309,25 @@ mod tests {
                     inputs: vec![], outputs: vec![], prims: vec![], mesh_stride: 0,
                 });
                 TEST_CLUSTER_GUEST_LOADS.set(None);
-                lowered.unwrap().nonuniform_handles
+                let lowered = lowered.unwrap();
+                (lowered.nonuniform_handles, lowered.dxil)
             })
         };
-        assert_eq!(counts(64, 4), [2, 1]);
-        assert_eq!(counts(65532, 4), [2, 2]);
-        assert_eq!(counts(64, 8), [2, 2]);
+        for n in 2..=8 {
+            let loads: Vec<_> = (0..n).map(|i| (4 + i, 4 * i)).collect();
+            assert_eq!(counts(64, &loads).map(|(n, _)| n), [n, 1]);
+        }
+        assert_eq!(counts(64, &[(0, 0), (1, 8), (4, 24)]).map(|(n, _)| n), [3, 1]);
+        for (low, loads) in [
+            (65532, [(0, 0), (1, 4)]),
+            (64, [(0, 0), (0, 4)]),
+            (64, [(0, 4), (1, 0)]),
+            (64, [(0, 0), (1, 256)]),
+        ] {
+            let [old, grouped] = counts(low, &loads);
+            assert_eq!(old.0, 2);
+            assert_eq!(old, grouped, "a rejected cluster must leave the DXIL identical");
+        }
     }
 
     #[test]
