@@ -442,6 +442,43 @@ impl Module {
         }
     }
 
+    /// Prove dispatch-uniformity without relying on the console or host
+    /// wave size. Only literals and data from this shader's user buffer
+    /// may enter the proof. A bounded walk rejects large expression trees.
+    pub(crate) fn uniform_user_address(&self, v: V, user: Option<V>) -> bool {
+        fn uniform(m: &Module, v: V, user: Option<V>, left: &mut usize) -> bool {
+            if *left == 0 {
+                return false;
+            }
+            *left -= 1;
+            match v {
+                V::Const(i) => matches!(m.consts[i as usize].1, Const::Int(_)),
+                V::Inst(i) => match &m.insts[i as usize].op {
+                    Op::Bin(Bin::Add | Bin::Sub | Bin::Mul | Bin::And | Bin::Or | Bin::Xor, a, b)
+                    | Op::Cmp(_, a, b) => uniform(m, *a, user, left) && uniform(m, *b, user, left),
+                    Op::Cast(Cast::Trunc | Cast::ZExt | Cast::SExt | Cast::Bitcast, v) => {
+                        uniform(m, *v, user, left)
+                    }
+                    Op::Select(c, a, b) => {
+                        uniform(m, *c, user, left) && uniform(m, *a, user, left)
+                            && uniform(m, *b, user, left)
+                    }
+                    Op::Extract(V::Inst(source), _) => {
+                        let Op::Call(func, args) = &m.insts[*source as usize].op else {
+                            return false;
+                        };
+                        m.funcs[*func as usize].name == "dx.op.cbufferLoadLegacy.i32"
+                            && matches!(args.as_slice(), [_, handle, V::Const(row)]
+                                if user == Some(*handle) && matches!(m.consts[*row as usize].1, Const::Int(_)))
+                    }
+                    _ => false,
+                },
+                _ => false,
+            }
+        }
+        uniform(self, v, user, &mut 32)
+    }
+
     pub(crate) fn type_of(&self, v: V) -> Ty {
         match v {
             V::Global(i) => self.globals[i as usize].ptr,
@@ -1437,6 +1474,33 @@ impl Module {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_proven_user_buffer_can_supply_uniform_guest_addresses() {
+        let mut m = Module::default();
+        let b = m.new_block();
+        let word = m.int(32);
+        let row_ty = m.named_struct("dx.types.CBufRet.i32", vec![word; 4]);
+        let ty = m.func_ty(row_ty, vec![word; 3]);
+        let load = m.function("dx.op.cbufferLoadLegacy.i32", ty, Some(Attr::ReadOnly), false);
+        let opcode = m.i32(59);
+        let user = m.i32(1);
+        let other = m.i32(2);
+        let undef = m.undef(word);
+        let known = m.call(b, load, vec![opcode, user, other]);
+        let known = m.extract(b, known, 0);
+        let untrusted = m.call(b, load, vec![opcode, other, user]);
+        let untrusted = m.extract(b, untrusted, 0);
+        let sum = m.bin(b, Bin::Add, known, opcode);
+        let mixed = m.bin(b, Bin::Add, known, untrusted);
+        for value in [known, sum, opcode] {
+            assert!(m.uniform_user_address(value, Some(user)));
+        }
+        for value in [untrusted, mixed, undef] {
+            assert!(!m.uniform_user_address(value, Some(user)));
+        }
+        assert!(!m.uniform_user_address(known, None));
+    }
 
     #[test]
     fn vbr_and_blocks() {
