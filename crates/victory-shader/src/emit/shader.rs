@@ -541,6 +541,12 @@ impl Shader {
         self.m.call(block, f, all)
     }
 
+    /// The user-data constant-buffer handle, once a word has been read
+    /// through [`Shader::user_word`]: the uniformity proof needs it.
+    pub(crate) fn user_handle(&self) -> Option<V> {
+        self.user_handle
+    }
+
     /// Read a dword from the constants the host binds for the whole shader.
     /// The entry block dominates all uses, including those behind stores.
     pub(crate) fn user_word(&mut self, index: u32) -> V {

@@ -5290,15 +5290,16 @@ impl<'a> Lower<'a> {
             l.i32_of(v)
         };
         let (mut lo, mut hi) = (word(self, 0)?, word(self, 1)?);
+        let user = self.s.user_handle();
         let mut nonuniform = !super::uniform_guest_loads()
-            || !self.s.m.uniform_user_address(lo, self.user_data)
-            || !self.s.m.uniform_user_address(hi, self.user_data);
+            || !self.s.m.uniform_user_address(lo, user)
+            || !self.s.m.uniform_user_address(hi, user);
         let c = self.cur;
         let (i32t, res) = (self.s.t.i32, self.s.t.res_ret);
         if !matches!(soffset, Operand::Scalar { code: NULL, .. }) {
             // An offset register counts up from the address.
             let so = self.operand(inst, &soffset)?;
-            nonuniform = nonuniform || !self.s.m.uniform_user_address(so, self.user_data);
+            nonuniform = nonuniform || !self.s.m.uniform_user_address(so, user);
             let sum = self.s.m.bin(c, Bin::Add, lo, so);
             let carry = self.s.m.cmp(c, pred::IULT, sum, lo);
             let carry = self.s.m.cast(c, Cast::ZExt, carry, i32t);
