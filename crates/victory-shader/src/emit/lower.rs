@@ -12416,6 +12416,9 @@ impl<'a> Lower<'a> {
             139,
             &[h, at, u, mask, al],
         );
+        // The same records the record's own words come from (`raw_words`):
+        // unchanged through a dispatch, so a load made before serves again.
+        self.s.m.mark_pure(r);
         let inside = self.s.m.i32((RECORD_PLACES * 16 - 1) & !15);
         [0, 1].map(|n| {
             let x = self.s.m.extract(c, r, n);
