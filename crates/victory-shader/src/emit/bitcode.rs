@@ -479,6 +479,38 @@ impl Module {
         uniform(self, v, user, &mut 32)
     }
 
+    /// The count and residue of low bits fixed by this i32 expression.
+    /// Unknown operations are left unconstrained.
+    pub(crate) fn low_bits_of(&self, v: V, depth: u8) -> (u32, u32) {
+        let integer = |v| match v {
+            V::Const(i) => match self.consts[i as usize].1 {
+                Const::Int(value) => Some(value as u32),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(value) = integer(v) {
+            return (32, value);
+        }
+        let V::Inst(i) = v else { return (0, 0) };
+        if depth == 0 {
+            return (0, 0);
+        }
+        let Op::Bin(op, a, b) = self.insts[i as usize].op else {
+            return (0, 0);
+        };
+        let Some(k) = integer(b) else { return (0, 0) };
+        let (bits, low) = self.low_bits_of(a, depth - 1);
+        match op {
+            Bin::And => (bits.max(k.trailing_zeros()), low & k),
+            Bin::Or => (bits.max((!k).trailing_zeros()), low | k),
+            Bin::Add => (bits, low.wrapping_add(k)),
+            Bin::Sub => (bits, low.wrapping_sub(k)),
+            Bin::Shl if k < 32 => ((bits + k).min(32), low << k),
+            _ => (0, 0),
+        }
+    }
+
     pub(crate) fn type_of(&self, v: V) -> Ty {
         match v {
             V::Global(i) => self.globals[i as usize].ptr,
@@ -1500,6 +1532,26 @@ mod tests {
             assert!(!m.uniform_user_address(value, Some(user)));
         }
         assert!(!m.uniform_user_address(known, None));
+    }
+
+    #[test]
+    fn guest_address_congruence_tracks_mask_shift_and_wrapping_offsets() {
+        let mut m = Module::default();
+        let b = m.new_block();
+        let word = m.int(32);
+        let dynamic = m.undef(word);
+        assert_eq!(m.low_bits_of(dynamic, 8), (0, 0));
+        let mask = m.i32(!63);
+        let four = m.i32(4);
+        let aligned = m.bin(b, Bin::And, dynamic, mask);
+        let after = m.bin(b, Bin::Add, aligned, four);
+        assert_eq!(m.low_bits_of(aligned, 8), (6, 0));
+        assert_eq!(m.low_bits_of(after, 8), (6, 4));
+        let shifted = m.bin(b, Bin::Shl, after, four);
+        assert_eq!(m.low_bits_of(shifted, 8), (10, 64));
+        let before = m.bin(b, Bin::Sub, aligned, four);
+        let (bits, residue) = m.low_bits_of(before, 8);
+        assert_eq!((bits, residue & 63), (6, 60));
     }
 
     #[test]

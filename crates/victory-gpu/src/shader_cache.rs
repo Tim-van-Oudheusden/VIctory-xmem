@@ -144,6 +144,9 @@ fn build() -> [u8; 32] {
         if victory_shader::emit::uniform_guest_loads() {
             bytes.extend_from_slice(b"uniform guest scalar load handles");
         }
+        if victory_shader::emit::cluster_guest_loads() {
+            bytes.extend_from_slice(b"paired guest global loads");
+        }
         bytes
     });
     let mut hash = blake3::Hasher::new();
