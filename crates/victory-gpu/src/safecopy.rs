@@ -6,10 +6,14 @@
 //! page instead of faulting: some 35,000 calls a frame, each of which locks
 //! the pages it copies, 39 ms of kernel time on the submitting thread alone.
 //!
-//! [`copy`] is one `rep movsb`. A fault in it is taken by the handler of
-//! [`crate::watch`] (`on_write`, the first in the process), which opens a
-//! block we guard ourselves and lets the copy go on, and otherwise sends it
-//! to its failing exit.
+//! [`copy`] is a loop of 32-byte loads and aligned stores (it was one `rep
+//! movsb`, which runs at 4.7 GB/s on Zen 3 and 4 when the destination lies 1
+//! to 15 bytes past the source modulo 4,096, and takes 27 ns for 8 bytes
+//! there: docs/RESEARCH-CORE-PROCESSING.md, 3.6). A fault in it is taken by
+//! the handler of [`crate::watch`] (`on_write`, the first in the process),
+//! which opens a block we guard ourselves and lets the copy go on (the
+//! instruction that faulted runs again), and otherwise sends it to its
+//! failing exit.
 
 use std::sync::OnceLock;
 
@@ -19,25 +23,117 @@ std::arch::global_asm!(
     ".globl victory_safe_copy_after",
     ".globl victory_safe_copy_failed",
     // rcx destination, rdx source, r8 bytes; eax: whether all were copied.
-    // A leaf that leaves the stack alone (the two registers it must give
-    // back are kept in volatile ones), so a stack walk through it works.
+    // A leaf that leaves the stack alone and uses only volatile registers
+    // (rax, rcx, rdx, r8 to r11, ymm0 to ymm5), so there is nothing to give
+    // back at either exit and a stack walk through it works. Every
+    // instruction that reads the source or writes the destination lies
+    // between `victory_safe_copy_at` and `victory_safe_copy_after`: the
+    // fault handler knows the copy by that range alone. The range must not
+    // overlap: every piece is loaded whole before it is stored, and the last
+    // 32 bytes before anything is stored.
     "victory_safe_copy:",
-    "mov r10, rsi",
-    "mov r11, rdi",
-    "mov rdi, rcx",
-    "mov rsi, rdx",
-    "mov rcx, r8",
+    "cmp r8, 32",
+    "jae 6f",
+    // Under 32 bytes: the first and the last 16, 8 or 4 bytes (they overlap),
+    // loaded and then stored. A byte at a time took 8.2 ns for 31 bytes
+    // where `rep movsb` took 3.3; this takes 2 at every length (timed on a
+    // 7800X3D).
+    "cmp r8, 16",
+    "jae 5f",
+    "cmp r8, 8",
+    "jae 4f",
+    "cmp r8, 4",
+    "jae 3f",
+    "test r8, r8",
+    "jz 2f",
     "victory_safe_copy_at:",
-    "rep movsb",
-    "victory_safe_copy_after:",
+    // 1 to 3 bytes: the first, the middle one and the last.
+    "mov r10, r8",
+    "shr r10, 1",
+    "movzx eax, byte ptr [rdx]",
+    "movzx r9d, byte ptr [rdx + r10]",
+    "movzx r11d, byte ptr [rdx + r8 - 1]",
+    "mov byte ptr [rcx], al",
+    "mov byte ptr [rcx + r10], r9b",
+    "mov byte ptr [rcx + r8 - 1], r11b",
+    // (The exits of the short copies lie inside the range; they cannot
+    // fault.)
+    "2:",
     "mov eax, 1",
-    "mov rsi, r10",
-    "mov rdi, r11",
+    "ret",
+    "3:",
+    "mov eax, dword ptr [rdx]",
+    "mov r9d, dword ptr [rdx + r8 - 4]",
+    "mov dword ptr [rcx], eax",
+    "mov dword ptr [rcx + r8 - 4], r9d",
+    "mov eax, 1",
+    "ret",
+    "4:",
+    "mov rax, qword ptr [rdx]",
+    "mov r9, qword ptr [rdx + r8 - 8]",
+    "mov qword ptr [rcx], rax",
+    "mov qword ptr [rcx + r8 - 8], r9",
+    "mov eax, 1",
+    "ret",
+    "5:",
+    "vmovdqu xmm0, xmmword ptr [rdx]",
+    "vmovdqu xmm1, xmmword ptr [rdx + r8 - 16]",
+    "vmovdqu xmmword ptr [rcx], xmm0",
+    "vmovdqu xmmword ptr [rcx + r8 - 16], xmm1",
+    "mov eax, 1",
+    "ret",
+    // 32 bytes and more: the first and the last 32 as they lie, the last
+    // loaded now and stored at the end.
+    "6:",
+    "vmovdqu ymm4, ymmword ptr [rdx]",
+    "vmovdqu ymm5, ymmword ptr [rdx + r8 - 32]",
+    "vmovdqu ymmword ptr [rcx], ymm4",
+    // r10: where the last 32 bytes go. r9: the first destination address on
+    // 32 bytes past the start (1 to 32 bytes on); rdx: the source's byte for
+    // it; r8: the bytes from there to the end, less 128.
+    "lea r10, [rcx + r8 - 32]",
+    "mov r9, rcx",
+    "and r9, -32",
+    "add r9, 32",
+    "sub rcx, r9",
+    "sub rdx, rcx",
+    "add r8, rcx",
+    "sub r8, 128",
+    "jb 8f",
+    // 128 bytes a turn: four loads, then four aligned stores.
+    "7:",
+    "vmovdqu ymm0, ymmword ptr [rdx]",
+    "vmovdqu ymm1, ymmword ptr [rdx + 32]",
+    "vmovdqu ymm2, ymmword ptr [rdx + 64]",
+    "vmovdqu ymm3, ymmword ptr [rdx + 96]",
+    "vmovdqa ymmword ptr [r9], ymm0",
+    "vmovdqa ymmword ptr [r9 + 32], ymm1",
+    "vmovdqa ymmword ptr [r9 + 64], ymm2",
+    "vmovdqa ymmword ptr [r9 + 96], ymm3",
+    "add rdx, 128",
+    "add r9, 128",
+    "sub r8, 128",
+    "jae 7b",
+    // Then 32 at a step, while there are bytes before the last 32.
+    "8:",
+    "add r8, 96",
+    "jle 10f",
+    "9:",
+    "vmovdqu ymm0, ymmword ptr [rdx]",
+    "vmovdqa ymmword ptr [r9], ymm0",
+    "add rdx, 32",
+    "add r9, 32",
+    "sub r8, 32",
+    "jg 9b",
+    "10:",
+    "vmovdqu ymmword ptr [r10], ymm5",
+    "victory_safe_copy_after:",
+    "vzeroupper",
+    "mov eax, 1",
     "ret",
     "victory_safe_copy_failed:",
+    "vzeroupper",
     "xor eax, eax",
-    "mov rsi, r10",
-    "mov rdi, r11",
     "ret",
     ".globl victory_wc_lines",
     ".globl victory_wc_at",
@@ -296,8 +392,21 @@ mod tests {
         assert!(on());
         let (a, b) = (Pages::new(1 << 16), Pages::new(1 << 16));
         a.fill();
-        for len in [0usize, 1, 3, 4, 8, 31, 64, 255, 4095, 4096, 4097, 60_000] {
-            for (da, sa) in [(0usize, 0usize), (1, 0), (0, 3), (5, 2)] {
+        // Every length to 300 (the short forms, the first and last 32 bytes
+        // alone, single steps, turns of 128 and what is left after them),
+        // with the destination on, before and after a multiple of 32.
+        for len in (0usize..=300).chain([4095, 4096, 4097, 60_000]) {
+            for (da, sa) in [
+                (0usize, 0usize),
+                (1, 0),
+                (0, 3),
+                (5, 2),
+                (16, 1),
+                (31, 32),
+                (32, 7),
+                (33, 0),
+                (63, 5),
+            ] {
                 // SAFETY: inside the two allocations.
                 unsafe {
                     std::ptr::write_bytes(b.0, 0xEE, b.1);
@@ -313,14 +422,74 @@ mod tests {
         }
     }
 
-    /// What the copies cost (ignored: a measurement): 64 KiB pieces of
-    /// scattered memory into a buffer the card reads, by the kernel and here.
+    /// `rep movsb`, as [`copy`] was, for the table of [`skew_costs`].
+    #[inline(never)]
+    unsafe fn rep_movsb(dst: *mut u8, src: *const u8, len: usize) {
+        // SAFETY: the caller's.
+        unsafe {
+            std::arch::asm!(
+                "rep movsb",
+                inout("rcx") len => _,
+                inout("rdi") dst => _,
+                inout("rsi") src => _,
+                options(nostack, preserves_flags)
+            )
+        };
+    }
+
+    /// GB/s by how far the destination lies past the source modulo 4,096
+    /// (the table of docs/RESEARCH-CORE-PROCESSING.md, 3.6): the loop here,
+    /// `rep movsb` and the C runtime's. Two buffers on 2 MiB, the source at
+    /// the start of a page, the same place each time, the best of 7 rounds.
+    fn skew_costs() {
+        const ALIGN: usize = 2 << 20;
+        const SKEWS: [usize; 7] = [0, 1, 8, 16, 48, 64, 2048];
+        fn row(name: &str, len: usize, dst: *mut u8, src: *const u8, f: impl Fn(*mut u8, *const u8, usize)) {
+            print!("{len:>8} bytes, {name:>9}:");
+            let count = ((64usize << 20) / len).clamp(16, 4_000_000);
+            for skew in SKEWS {
+                let mut best = f64::MAX;
+                for _ in 0..7 {
+                    let t = crate::clock::Instant::now();
+                    for _ in 0..count {
+                        f(dst.wrapping_add(skew), src, std::hint::black_box(len));
+                    }
+                    best = best.min(t.elapsed().as_secs_f64());
+                }
+                print!(" {:7.1}", count as f64 * len as f64 / best / 1e9);
+            }
+            println!();
+        }
+        let (from, to) = (Pages::new((4 << 20) + 2 * ALIGN), Pages::new((4 << 20) + 2 * ALIGN));
+        from.fill();
+        to.fill();
+        let on_2_mib = |p: &Pages| p.0.wrapping_add(p.0.addr().wrapping_neg() & (ALIGN - 1));
+        let (src, dst) = (on_2_mib(&from).cast_const(), on_2_mib(&to));
+        println!("GB/s by the destination's skew:  {}", SKEWS.map(|s| format!("{s:>7}")).join(" "));
+        for len in [8usize, 64, 256, 4 << 10, 64 << 10, 4 << 20] {
+            // SAFETY: inside the two allocations, which do not overlap.
+            row("the loop", len, dst, src, |d, s, n| unsafe {
+                assert!(victory_safe_copy(d, s, n) != 0)
+            });
+            // SAFETY: as above.
+            row("rep movsb", len, dst, src, |d, s, n| unsafe { rep_movsb(d, s, n) });
+            // SAFETY: as above.
+            row("memcpy", len, dst, src, |d, s, n| unsafe {
+                std::ptr::copy_nonoverlapping(s, d, n)
+            });
+        }
+    }
+
+    /// What the copies cost (ignored: a measurement): by the destination's
+    /// skew ([`skew_costs`]), and 64 KiB pieces of scattered memory into a
+    /// buffer the card reads, by the kernel and here.
     #[test]
     #[ignore]
     fn copy_costs() {
         use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
         use windows_sys::Win32::System::Threading::GetCurrentProcess;
         assert!(on());
+        skew_costs();
         let Some(host) = crate::host::host() else {
             return;
         };
@@ -371,9 +540,57 @@ mod tests {
                     true
                 });
                 println!(
-                    "{piece:>6} bytes into {what}: kernel {:.2} us ({:.1} GB/s), rep movsb {:.2} us ({:.1} GB/s), memcpy {:.2} us ({:.1} GB/s)",
+                    "{piece:>6} bytes into {what}: kernel {:.2} us ({:.1} GB/s), here {:.2} us ({:.1} GB/s), memcpy {:.2} us ({:.1} GB/s)",
                     kernel.0, kernel.1, here.0, here.1, std_copy.0, std_copy.1
                 );
+            }
+        }
+    }
+
+    /// A copy that reaches a page it cannot read or cannot write fails,
+    /// whichever of its loads or stores gets there: every instruction that
+    /// can fault lies in the range the handler knows. The bytes around the
+    /// destination stay as they were.
+    #[test]
+    fn a_fault_in_any_piece_is_a_failure() {
+        assert!(on());
+        let (a, b) = (Pages::new(3 << 12), Pages::new(3 << 12));
+        a.fill();
+        let mut old = 0;
+        // SAFETY: pages of our allocations; the copies stay inside them.
+        unsafe {
+            std::ptr::write_bytes(b.0, 0xEE, b.1);
+            VirtualProtect(a.0.add(4096).cast(), 4096, PAGE_NOACCESS, &mut old);
+            VirtualProtect(b.0.add(8192).cast(), 4096, PAGE_READONLY, &mut old);
+            for len in (1usize..=200).chain([255, 256, 257, 300, 1000]) {
+                // `inside` bytes of the copy lie in the forbidden page.
+                for inside in (1..=len.min(40)).chain([len / 2, len - 1, len]).filter(|&n| n > 0) {
+                    for skew in [0usize, 1, 31] {
+                        // The source ends in a page that cannot be read.
+                        let src = a.0.add(4096 + inside - len);
+                        assert!(!copy(b.0.add(64 + skew), src, len), "source, {len} {inside} {skew}");
+                        // The destination ends in one that cannot be written.
+                        let dst = b.0.add(8192 + inside - len);
+                        assert!(!copy(dst, a.0.add(skew), len), "destination, {len} {inside} {skew}");
+                    }
+                }
+            }
+            let to = std::slice::from_raw_parts(b.0, b.1);
+            // Nothing before the first destination, nothing between the two
+            // (the first ends within 64 + 31 + 1,000 bytes, the second
+            // begins at most 1,000 before the last page), nothing in the
+            // last page.
+            assert!(to[..64].iter().all(|&x| x == 0xEE));
+            assert!(to[64 + 31 + 1000..8192 - 1000].iter().all(|&x| x == 0xEE));
+            assert!(to[8192..].iter().all(|&x| x == 0xEE));
+            VirtualProtect(b.0.add(8192).cast(), 4096, PAGE_READWRITE, &mut old);
+            // The forbidden page in the middle of the source, both ends
+            // readable: the first 32 bytes or a turn of the loop reaches it.
+            for before in [1usize, 31, 32, 33, 100, 200] {
+                for after in [1usize, 32, 100] {
+                    let src = a.0.add(4096 - before);
+                    assert!(!copy(b.0, src, before + 4096 + after), "{before} {after}");
+                }
             }
         }
     }
