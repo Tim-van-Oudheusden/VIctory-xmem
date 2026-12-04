@@ -916,8 +916,14 @@ struct Move {
 }
 
 fn runs(mut moves: Vec<Move>, most: usize) -> Vec<(usize, usize, usize)> {
-    moves.sort_unstable_by(|a, b| b.weight.cmp(&a.weight));
-    moves.truncate(most);
+    if most == 0 {
+        return Vec::new();
+    }
+    // The weights only choose who stays when not all fit.
+    if moves.len() > most {
+        moves.sort_unstable_by(|a, b| b.weight.cmp(&a.weight));
+        moves.truncate(most);
+    }
     moves.sort_unstable_by_key(|m| (m.id, m.index));
     let mut runs: Vec<(usize, usize, usize)> = Vec::new();
     for m in moves {
@@ -967,7 +973,15 @@ fn tick(ticks: u64) {
             word.store(0, Ordering::Relaxed);
         }
     }
-    let by_id = |id: usize| pools.iter().find(|(i, _)| *i == id).map(|(_, p)| p);
+    // The pools by their id, for the heat's pages (a look for each).
+    let by: Vec<Option<&Arc<Paged>>> = {
+        let mut by = vec![None; pools.last().map_or(0, |(id, _)| id + 1)];
+        for (id, paged) in &pools {
+            by[*id] = Some(paged);
+        }
+        by
+    };
+    let by_id = |id: usize| by.get(id).copied().flatten();
     let mut warm: Vec<(&Arc<Paged>, usize)> = Vec::new();
     for (w, word) in HEAT.iter().enumerate() {
         if word.load(Ordering::Relaxed) == 0 {
@@ -1031,7 +1045,12 @@ fn tick(ticks: u64) {
     // leaves out) and the CPU never touched; they go up after the warm ones.
     let mut seen: Vec<Move> = Vec::new();
     let pressed = free < LOW || live > room;
-    let want_seen = ticks.is_multiple_of(WAVE) && !pressed && moves() && seen_moves();
+    // Who moves is planned on a wave's tick only (upstream's 0b3d415): on
+    // the four ticks between, the lists were filled, with a look at every
+    // view of every touched page on the card, and dropped. The tally, the
+    // retirings, the strikes and the rests keep every tick.
+    let wave = ticks.is_multiple_of(WAVE);
+    let want_seen = wave && !pressed && moves() && seen_moves();
     let mut retires = RETIRES;
     let tally = reads();
     for (id, paged) in &pools {
@@ -1045,6 +1064,9 @@ fn tick(ticks: u64) {
                 if tally && age < COLD {
                     let now = age <= 1 && paged.hits[index].load(Ordering::Relaxed) >= WARM;
                     hot[if now { HOT_CARD } else { WARM_CARD }] += 1;
+                }
+                if !wave {
+                    continue;
                 }
                 let m = Move {
                     id: *id,
@@ -1125,11 +1147,13 @@ fn tick(ticks: u64) {
                 }
             }
             hot[HOT_UP] += 1;
-            up.push(Move {
-                id: *id,
-                index,
-                weight: hits,
-            });
+            if wave {
+                up.push(Move {
+                    id: *id,
+                    index,
+                    weight: hits,
+                });
+            }
         }
         if tally {
             for (cell, n) in paged.hot.iter().zip(hot) {
@@ -1142,7 +1166,7 @@ fn tick(ticks: u64) {
     if tally {
         HOT_TICKS.fetch_add(1, Ordering::Relaxed);
     }
-    if !ticks.is_multiple_of(WAVE) {
+    if !wave {
         return;
     }
     let mut budget = MOST;
