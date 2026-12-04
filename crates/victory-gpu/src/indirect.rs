@@ -2853,6 +2853,19 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
         assert_eq!((kept, zeroed), (2, (RECORDS as usize) - 2));
     }
 
+    /// The state `list` tracks for its scratch buffer after a clamp into
+    /// it: readable as indirect arguments. A list with enhanced barriers
+    /// names no state around a clamp (`around` gives `Around::Named`, and
+    /// `clamp_into` notes nothing), so there the buffer stays in the common
+    /// state it was made in. This host (RADV under vkd3d-proton) has them.
+    fn clamped(list: &HostList) -> D3D12_RESOURCE_STATES {
+        if list.list.precise().is_some() {
+            D3D12_RESOURCE_STATE_COMMON
+        } else {
+            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT
+        }
+    }
+
     /// Exercises `HostList::indirect_scratch`, `bound`, the scratch buffer's
     /// tracked state, `Host::execute`, and `HostList::reset` end-to-end on
     /// the host device.
@@ -2878,7 +2891,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
             (count_ptr as *mut u32).write_volatile(2);
         }
 
-        let args = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
+        let args = clamped(&list);
         // First two calls fit inside the initial 64 KiB scratch buffer and
         // must reuse the exact same `ID3D12Resource`, which stays readable
         // as arguments between them.
@@ -3305,10 +3318,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
             for (groups, src) in windows.iter().zip(&sources) {
                 let spec = (KIND_DISPATCH, STEP, groups.len() as u32);
                 let scratch = bound_ahead(&list, (src, 0), spec).unwrap();
-                assert_eq!(
-                    list.indirect_state(&scratch),
-                    D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT
-                );
+                assert_eq!(list.indirect_state(&scratch), clamped(&list));
                 // SAFETY: an open list; the worker's root signature and
                 // pipeline; buffers the test holds until the list has run.
                 unsafe {
