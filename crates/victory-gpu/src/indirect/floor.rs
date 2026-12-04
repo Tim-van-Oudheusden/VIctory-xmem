@@ -2601,6 +2601,89 @@ fn floor_mesh() {
                 None,
             );
         }
+        drain_rows(&card, &scene, &words, &sig);
+    }
+}
+
+/// What a wait costs the draws in flight around it (the `D` rows of
+/// `floor_mesh`): lists of [`N`] rounds of [a mesh draw of one small
+/// triangle, a dispatch of one group, a wait of one kind]. A wait that names
+/// only what the dispatch ran lets the draws before it go on; one that names
+/// everything holds the next draw until they are done. Each row against the
+/// first (no wait) is what that wait costs a round with draws in flight: the
+/// figure the record never had for the full waits, joints and legacy
+/// barriers of ours (`docs/ARCHITECTURE-PERF.md`, "Fewer full waits").
+fn drain_rows(
+    card: &Card,
+    scene: &dyn Fn(&ID3D12GraphicsCommandList7),
+    words: &[u32; 5],
+    sig: &ID3D12CommandSignature,
+) {
+    if !card.precise {
+        println!("D rows need precise barriers: skipped");
+        return;
+    }
+    let v0 = card.compute(V0, false);
+    // SAFETY: a live buffer.
+    let src = unsafe { card.big[0].GetGPUVirtualAddress() };
+    let one = std::slice::from_ref(&v0);
+    let plan = plain(one, src);
+    let full = D3D12_GLOBAL_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC_ALL,
+        SyncAfter: D3D12_BARRIER_SYNC_ALL,
+        AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
+        AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+    };
+    let kinds: [(&str, Option<D3D12_GLOBAL_BARRIER>, bool); 7] = [
+        ("no wait", None, false),
+        ("precise, compute (waits::after(COMPUTE))", Some(crate::waits::after(crate::waits::COMPUTE)), false),
+        ("precise, compute to indirect (waits::CLAMPED)", Some(crate::waits::CLAMPED), false),
+        (
+            "precise, compute, copies and clears (a joint after compute lists)",
+            Some(crate::waits::after(
+                crate::waits::COMPUTE | crate::waits::COPIES | crate::waits::CLEARS,
+            )),
+            false,
+        ),
+        ("precise, every shader (waits::after(SHADERS))", Some(crate::waits::after(crate::waits::SHADERS)), false),
+        ("full wait (SYNC_ALL, ACCESS_COMMON: place::wait_for_all)", Some(full), false),
+        ("legacy UAV barrier", None, true),
+    ];
+    for (name, barrier, legacy) in kinds {
+        let args = card.args.clone();
+        let run = card.run(&mut |l, _| {
+            scene(l);
+            // SAFETY: an open list; live objects.
+            unsafe {
+                l.SetDescriptorHeaps(&[Some(card.heap.clone())]);
+                l.SetComputeRootSignature(&v0.root);
+                l.SetPipelineState(&v0.pso);
+                card.bind(l, &v0.params, &plan, 0, true);
+                for i in 0..N {
+                    l.SetGraphicsRoot32BitConstants(0, 5, words.as_ptr().cast(), 0);
+                    l.ExecuteIndirect(sig, 1, &args, u64::from(i) * STEP, None, 0);
+                    l.Dispatch(1, 1, 1);
+                    if let Some(b) = &barrier {
+                        l.Barrier(&[D3D12_BARRIER_GROUP {
+                            Type: D3D12_BARRIER_TYPE_GLOBAL,
+                            NumBarriers: 1,
+                            Anonymous: D3D12_BARRIER_GROUP_0 {
+                                pGlobalBarriers: b,
+                            },
+                        }]);
+                    }
+                    if legacy {
+                        l.ResourceBarrier(&[super::uav_barrier()]);
+                    }
+                }
+            }
+        });
+        line(
+            &format!("D a mesh draw, a one-group dispatch and a wait: {name}"),
+            N,
+            &run,
+            None,
+        );
     }
 }
 
