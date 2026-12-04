@@ -1318,6 +1318,9 @@ pub(crate) struct HostList {
     /// The D3D12 type the list was made as (0 direct, 2 compute): what
     /// queue it may be sent to.
     made_as: u8,
+    /// What records clamped on the CPU charged the list's budget since its
+    /// reset (`crate::draw`'s `cpu_clamped`).
+    cpu_budget: std::sync::Arc<std::sync::atomic::AtomicU64>,
     allocator: Mutex<Aged>,
     /// With barriers held and joined (`rec`).
     pub(crate) list: rec::Rec,
@@ -1454,6 +1457,12 @@ impl HostList {
     /// The D3D12 type it was made as: 0 direct, 2 compute.
     pub(crate) fn made_as(&self) -> u8 {
         self.made_as
+    }
+
+    /// The budget records clamped on the CPU charge, shared with the steps
+    /// that clamp them at submission.
+    pub(crate) fn cpu_budget(&self) -> std::sync::Arc<std::sync::atomic::AtomicU64> {
+        self.cpu_budget.clone()
     }
 
     /// What ran in the list since its last wait, as `crate::waits` bits:
@@ -3780,13 +3789,20 @@ fn late_line(frames: f64) {
         ]
         .map(take);
         tracing::info!(
-            "waits of ours per frame: before a placed copy {:.1} named copies only, {:.1} compute, {:.1} draws              (VICTORY_PRECISE_COPIES {}); joints that waited for compute only {:.1} (VICTORY_JOINTS_BY_KIND);              budget renewals by a pass of their own {renew_pass:.1}, by the list's first clamp pass {renew_in:.1};              root constants left out as set {:.0}; scatter dispatches of sends {scatters:.1}; arena jobs              {arena_jobs:.1} with {arena_waits:.1} barriers",
+            "waits of ours per frame: before a placed copy {:.1} named copies only, {:.1} compute, {:.1} draws \
+             (VICTORY_PRECISE_COPIES {}); joints that waited for compute only {:.1} (VICTORY_JOINTS_BY_KIND); \
+             budget renewals by a pass of their own {renew_pass:.1}, by the list's first clamp pass {renew_in:.1}; \
+             root constants left out as set {:.0}; scatter dispatches of sends {scatters:.1}; arena jobs \
+             {arena_jobs:.1} with {arena_waits:.1} barriers; records clamped on the CPU {:.1} ({:.1} refused, \
+             VICTORY_CPU_CLAMP)",
             narrow[0],
             narrow[1],
             narrow[2],
             if place::precise_copies() { "on" } else { "off" },
             take(&JOINTS_BY_KIND),
             take(&crate::draw::CONSTANTS_SKIPPED),
+            take(&crate::draw::CPU_CLAMPED),
+            take(&crate::draw::CPU_REFUSED),
         );
     }
     {
@@ -4195,6 +4211,7 @@ impl Host {
                 ran: std::sync::atomic::AtomicU8::new(RAN_AT_START),
                 title_kind: std::sync::atomic::AtomicU8::new(0),
                 made_as: kind,
+                cpu_budget: Default::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
                 title_calls: std::sync::atomic::AtomicU64::new(0),
                 indirect_run: Mutex::default(),
@@ -5317,6 +5334,7 @@ impl HostList {
     pub(crate) fn reset(&self) {
         self.arena_uses.store(false, Ordering::Release);
         self.ran.store(RAN_AT_START, Ordering::Relaxed);
+        self.cpu_budget.store(0, Ordering::Relaxed);
         // What a list that was not closed still holds back goes with it.
         self.list.forget();
         *self.indirect_run() = None;

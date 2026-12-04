@@ -322,6 +322,56 @@ fn widest(amd: bool) -> u32 {
     if amd { 1 << 20 } else { 65_535 }
 }
 
+/// A list's budget of vertex instances or threads (groups counted as 64,
+/// mesh groups as 128), as [`SOURCE`] has it.
+pub(crate) const BUDGET: u64 = 1 << 27;
+
+/// The clamp of one record of `kind` (PC numbering: 0 draw, 1 indexed draw,
+/// 2 dispatch, 10 mesh dispatch) on the CPU, by the bounds the passes use
+/// (`batch`'s `RECORD`): the record as the card is to read it, and what it
+/// costs the list's budget.
+pub(crate) fn clamp_on_cpu(kind: u32, mut r: [u32; 5]) -> ([u32; 5], u64) {
+    const GROUPS: u64 = 1 << 20;
+    static WIDEST: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    let widest = *WIDEST.get_or_init(|| widest(host().is_some_and(|h| amd(&h.device))));
+    match kind {
+        0 | 1 => {
+            if r[0] >= 1 << 23 {
+                r[0] = 0;
+                r[1] = 0;
+            }
+            r[1] = r[1].min((1u32 << 26) / r[0].max(1));
+            (r, u64::from(r[0]) * u64::from(r[1]))
+        }
+        2 => {
+            let x = r[0].min(if r[0] <= widest { widest } else { 65_535 });
+            let (y, z) = (r[1].min(65_535), r[2].min(65_535));
+            let (x, y, z) = if (y != 0 && u64::from(x) > GROUPS / u64::from(y))
+                || (z != 0 && u64::from(x) * u64::from(y) > GROUPS / u64::from(z))
+            {
+                (0, 0, 0)
+            } else {
+                (x, y, z)
+            };
+            r[..3].copy_from_slice(&[x, y, z]);
+            (r, u64::from(x) * u64::from(y) * u64::from(z) * 64)
+        }
+        _ => {
+            if r[0] > 65_535 {
+                r[..3].fill(0);
+            }
+            if mesh_one_dimensional() {
+                r[1] = 1;
+                r[2] = 1;
+            } else {
+                r[1] = r[1].min(1);
+                r[2] = r[2].min(1);
+            }
+            (r, u64::from(r[0]) * u64::from(r[1]) * u64::from(r[2]) * 128)
+        }
+    }
+}
+
 /// Whether `device` is an AMD card's.
 pub(crate) fn amd(device: &ID3D12Device) -> bool {
     use windows::Win32::Graphics::Dxgi::{

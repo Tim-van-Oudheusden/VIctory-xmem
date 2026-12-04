@@ -434,6 +434,14 @@ pub(crate) struct State {
     /// Root constants set on the list since its root signature of that kind
     /// was set, by parameter: graphics, compute ([`skip_same_constants`]).
     sent_constants: [Vec<(u32, Vec<u32>)>; 2],
+    /// Upload memory for records clamped on the CPU ([`cpu_clamps`]): the
+    /// host list it is of, the buffer, the offset of its first byte, its
+    /// mapping, the bytes used.
+    cpu_records: Option<CpuRecords>,
+    /// A title buffer copy was placed in the list since its start: records
+    /// are no longer clamped on the CPU, which reads them before the list
+    /// runs ([`cpu_clamps`]).
+    copied_here: bool,
     host_heaps: [usize; 2],
     /// The dynamic slots the list holds: title heap, first, count; given
     /// back when the list has run, is reset or released.
@@ -5425,6 +5433,34 @@ impl State {
     }
 }
 
+/// Upload memory a list's CPU-clamped records go to ([`State::cpu_clamped`]).
+struct CpuRecords {
+    list: usize,
+    buffer: ID3D12Resource,
+    offset: u64,
+    at: usize,
+    used: u64,
+}
+
+// SAFETY: a mapping of the list's own upload memory, written at submission
+// by the submitting thread only.
+unsafe impl Send for CpuRecords {}
+
+/// Whether a single record without a count, in title memory only the CPU
+/// writes (a host copy that is not title memory in place), with no title
+/// buffer copy placed in the list before it, is clamped on the CPU at
+/// submission into the list's upload memory, which the execution reads: no
+/// clamp pass and no wait for it. On unless `VICTORY_CPU_CLAMP=0`.
+fn cpu_clamps() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on_unless_zero("VICTORY_CPU_CLAMP"))
+}
+
+/// Since the last frame line: records clamped on the CPU, and those of them
+/// that found the list's budget spent.
+pub(crate) static CPU_CLAMPED: AtomicU64 = AtomicU64::new(0);
+pub(crate) static CPU_REFUSED: AtomicU64 = AtomicU64::new(0);
+
 /// Whether root constants equal to those last set for the same parameter
 /// of the same root signature are not set again: on unless
 /// `VICTORY_SKIP_SAME_CONSTANTS=0`.
@@ -5467,6 +5503,7 @@ impl State {
 
     /// A buffer was copied to: what was clamped of it ahead is clamped anew.
     pub(crate) fn copied(&mut self) {
+        self.copied_here = true;
         self.window = None;
         if self.batch.take().is_some() {
             crate::indirect::batch::count(crate::indirect::batch::BY_COPY);
@@ -5536,6 +5573,68 @@ impl State {
         });
         batch::count(batch::OPENED);
         Some((scratch, at, batch::SLOT, true))
+    }
+
+    /// The record of `kind` at title address `arguments`, clamped on the CPU
+    /// when the list is submitted into upload memory of the list
+    /// ([`cpu_clamps`]): where it is, the step, and no pass. `None` where it
+    /// is not done.
+    fn cpu_clamped(
+        &mut self,
+        list: &HostList,
+        arguments: u64,
+        kind: u32,
+    ) -> Option<(ID3D12Resource, u64, u32, bool)> {
+        if !cpu_clamps() || self.copied_here || !arguments.is_multiple_of(4) {
+            return None;
+        }
+        let words = crate::indirect::batch::words(kind)? as usize;
+        const SLOT: u64 = crate::indirect::batch::SLOT as u64;
+        const CHUNK: u64 = 4096;
+        let fresh = match &self.cpu_records {
+            Some(r) => r.list != std::ptr::from_ref(list) as usize || r.used + SLOT > CHUNK,
+            None => true,
+        };
+        if fresh {
+            let (buffer, offset, at) = list.scratch_at(CHUNK)?;
+            list.keep(&buffer);
+            self.cpu_records = Some(CpuRecords {
+                list: std::ptr::from_ref(list) as usize,
+                buffer,
+                offset,
+                at: at as usize,
+                used: 0,
+            });
+        }
+        let r = self.cpu_records.as_mut()?;
+        let (place, to) = (r.offset + r.used, r.at + r.used as usize);
+        r.used += SLOT;
+        let buffer = r.buffer.clone();
+        let budget = list.cpu_budget();
+        list.defer_host_read(arguments as usize, words * 4, move || {
+            let mut record = [0u32; 5];
+            crate::host::copy_mapped(
+                record.as_mut_ptr().cast(),
+                arguments as *const u8,
+                words * 4,
+                false,
+            );
+            let (clamped, cost) = crate::indirect::clamp_on_cpu(kind, record);
+            let was = budget.fetch_add(cost, Ordering::Relaxed);
+            let clamped = if was.saturating_add(cost) > crate::indirect::BUDGET {
+                CPU_REFUSED.fetch_add(1, Ordering::Relaxed);
+                [0; 5]
+            } else {
+                clamped
+            };
+            // SAFETY: the list's own upload memory, SLOT bytes at `to`, which
+            // the card reads only once the list runs, after this.
+            unsafe {
+                std::ptr::copy_nonoverlapping(clamped.as_ptr(), to as *mut u32, words);
+            }
+        });
+        CPU_CLAMPED.fetch_add(1, Ordering::Relaxed);
+        Some((buffer, place, SLOT as u32, false))
     }
 
     /// Records one indirect execution now ([`State::execute_indirect`]'s,
@@ -5719,8 +5818,14 @@ impl State {
         if ordered {
             self.window = None;
         }
-        // One record without a count: clamped in a batch (`batches`).
-        let batch = if max == 1 && count.is_none() {
+        // One record without a count: clamped on the CPU where only the CPU
+        // writes it ([`cpu_clamps`]), else in a batch (`batches`).
+        let cpu = (max == 1 && count.is_none() && !ordered && !args.in_place())
+            .then(|| self.cpu_clamped(list, arguments, kind))
+            .flatten();
+        let batch = if cpu.is_some() {
+            cpu
+        } else if max == 1 && count.is_none() {
             args.refresh(list, arguments, len);
             self.batched(list, &args, arguments, kind)
         } else {
