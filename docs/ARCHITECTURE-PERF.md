@@ -3449,3 +3449,37 @@ Every lever of the branch on, the compute queue included, after `shaders` and `w
 
 The new figures of `tools/analyze.py` (every second, the long frames counted every frame) are in this run's
 log for the first time.
+
+### The run with every lever on (`play-20261204-141829`, go 13:20:42 UTC, `VICTORY_PRESENT_TIMING=1`)
+
+29.4 fps, 34.9 ms a frame at 9,555 draws, the card 98.4 % busy. Walk / drive, halves of the run:
+
+| Figure | `-002052` (`main`) | `-132133` (queue off, slow round) | This run | Expected |
+|---|---|---|---|---|
+| the game through the world's loading | yes | yes | yes, the queue on | so |
+| frame time at 9,500 draws | 31.2 / 35.4 ms | 31.3 / 37.2 ms | 32.8 / 36.6 ms | under `-002052`: not so, 1.6 / 1.2 ms above |
+| every second: 95th; 99th | 39.5; 41.3 ms | 42.9; 48.4 ms | 42.7; 46.1 ms | under `-132133`: a little |
+| every frame: 1 % low; 0.1 % low; over 60 ms | | | 11.8; 8.7 fps; 2.2 % (0.7 % walk, 3.8 % drive) | first figures of a run without frame generation |
+| the submitting thread's wait for the heaps' records | 1.30 / 1.20 ms | 18.6 / 18.6 ms | 6.4 / 5.2 ms | near 1.3: not so, a third of what it was |
+| preparing a frame | 4.9 / 6.5 ms | 21.8 / 24.2 ms | 9.9 / 11.1 ms | |
+| the thread standing for the card | 15.3 / 14.6 ms | 4.3 / 4.9 ms | 13.1 / 13.8 ms | |
+| full waits of ours a frame | 88 / 102 | 19 / 19 | 19 / 18 | about 19: so |
+| ExecuteCommandLists calls a frame | 18.5 / 18.2 | 17.6 / 17.5 | 8.8 / 8.7 | |
+| compute flights a frame; direct flights while one was in the air | | queue off | 9.2; 8.7 | flights each frame: so |
+| the direct queue's waits for the compute queue; the other way | | | 5.3; 12.0 a frame | about 12: the other way round |
+| the card idle; of it behind our thread | 0.13 / 0.91; 0.11 / 0.64 ms | 0.37 / 1.53; 0.37 / 1.29 ms | 0.20 / 0.98; 0.17 / 0.69 ms | |
+| list translation, all threads | 48.1 / 53.2 ms | 47.6 / 56.3 ms | 53.8 / 61.8 ms | |
+
+- The compute queue runs: nine flights a frame, and as many direct flights go while one is in the air, the
+  overlap section 10 never had a figure for. The mend of the hang held through loading and play.
+- The frame is no faster for it. The card is as busy as on `main` (98.4 %), the submitting thread stands for
+  it 13 to 14 ms a frame as before, and the card idles as little: the frame is still the card's, and the card
+  takes 1.2 to 1.6 ms a frame longer for the same draws. What makes it longer is not split by this run: since
+  `-002052` the frame has the narrowed waits, the compute queue beside the draws, the slot hint's branch, the
+  chunk handles once a block, and the translator round of `perf-processing` (wave32 lanes, the multiply-add
+  kept fused, upstream's picks), each of which changes what the card runs [inference that it is one of
+  these].
+- The records' round is a third of what it was, and still 4 to 5 ms a frame above `main`'s.
+- Calls to the queue halved (the compute flights go in their own call, and the joints).
+- Next, one at a time beside this run: `VICTORY_COMPUTE_QUEUE=0` (no new key: what the queue costs or gives
+  the card), then `VICTORY_SLOT_HINT=0` (a new key: `shaders` and `warm`).
