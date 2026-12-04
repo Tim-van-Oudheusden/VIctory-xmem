@@ -19,5 +19,7 @@
 //! 1: upstream's 11 to 20 in one round (the legacy multiply and its zero
 //! addend, pure loads of records and of the directory, user-data rows loaded
 //! once, the directory's shorter selection, wave32 lane numbers and masks in
-//! host waves of 64) on this fork's records' copy.
+//! host waves of 64) on this fork's records' copy; the early depth test
+//! wherever the title asks (b97c80a); the fused multiply-add marked
+//! `dx.precise`.
 pub const FORK_TRANSLATOR_REVISION: u32 = 1;

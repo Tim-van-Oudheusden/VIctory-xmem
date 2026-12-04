@@ -30,6 +30,10 @@ use victory_shader::resource::RootIndexedView;
 use victory_shader::{HwStage, RootType};
 
 static CACHE: OnceLock<Cache> = OnceLock::new();
+/// Where the cache is, and the entries met since [`track_used`], if asked.
+static DIR: OnceLock<PathBuf> = OnceLock::new();
+static USED: std::sync::Mutex<Option<std::collections::HashSet<PathBuf>>> =
+    std::sync::Mutex::new(None);
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
 /// Hits on entries an earlier build of the translator made, which are
@@ -44,12 +48,56 @@ pub(crate) const SOURCE: &str = victory_shader::emit::SOURCE;
 
 /// Keeps translated shaders in `dir` from now on.
 pub fn use_shader_cache(dir: PathBuf) {
-    match Cache::open(dir) {
+    match Cache::open(dir.clone()) {
         Ok(cache) => {
             let _ = CACHE.set(cache);
+            let _ = DIR.set(dir);
         }
         Err(e) => tracing::warn!(error = %e, "no shader cache"),
     }
+}
+
+/// From now on every entry met is noted, for [`unused`].
+pub fn track_used() {
+    *USED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Default::default());
+}
+
+/// The entries of the cache that were not met since [`track_used`] and were
+/// last written `older` ago and more, with their bytes: translations of an
+/// earlier translator or of other settings (each has a key of its own, and
+/// they pile up: 15.9 of 17.2 GB on the test machine on 2026-12-04). Empty
+/// unless every shader went through the cache since `track_used` was called
+/// (`victory shaders`).
+pub fn unused(older: std::time::Duration) -> Vec<(PathBuf, u64)> {
+    let used = USED.lock().unwrap_or_else(|e| e.into_inner());
+    let (Some(used), Some(dir)) = (used.as_ref(), DIR.get()) else {
+        return Vec::new();
+    };
+    let now = std::time::SystemTime::now();
+    let mut found = Vec::new();
+    for sub in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        // Entries lie in folders named by two hex digits (`Cache::path_for`).
+        let two = sub
+            .file_name()
+            .to_str()
+            .is_some_and(|n| n.len() == 2 && n.bytes().all(|c| c.is_ascii_hexdigit()));
+        if !two {
+            continue;
+        }
+        for e in std::fs::read_dir(sub.path()).into_iter().flatten().flatten() {
+            let Ok(meta) = e.metadata() else { continue };
+            let old = meta
+                .modified()
+                .ok()
+                .and_then(|at| now.duration_since(at).ok())
+                .is_some_and(|age| age >= older);
+            let path = e.path();
+            if meta.is_file() && old && !used.contains(&path) {
+                found.push((path, meta.len()));
+            }
+        }
+    }
+    found
 }
 
 /// Shaders found in the cache and translated since the start.
@@ -309,6 +357,9 @@ fn cached_by(
             .get_or_convert(&converter, &input)
             .map_err(|e| format!("{e:#}"))?;
         if let Some((shader, made_by)) = std::fs::read(&path).ok().and_then(|b| decode(&b)) {
+            if let Some(used) = USED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                used.insert(path.clone());
+            }
             let ran = converter.ran.load(Ordering::Relaxed);
             if !ran && made_by != source.as_bytes() {
                 STALE.fetch_add(1, Ordering::Relaxed);

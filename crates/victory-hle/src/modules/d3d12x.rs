@@ -65,6 +65,27 @@ pub fn stale_shaders() -> (u64, u64, u64) {
     }
 }
 
+/// Notes every cached translation met from now on, for
+/// [`unused_shaders`] (`victory_gpu::shader_cache`).
+pub fn track_shader_use() {
+    #[cfg(windows)]
+    victory_gpu::shader_cache::track_used();
+}
+
+/// The cached translations not met since [`track_shader_use`] and last
+/// written `older` ago and more, with their bytes.
+pub fn unused_shaders(older: std::time::Duration) -> Vec<(std::path::PathBuf, u64)> {
+    #[cfg(windows)]
+    {
+        victory_gpu::shader_cache::unused(older)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = older;
+        Vec::new()
+    }
+}
+
 /// The fork's offline warm-up (`victory translate --warm`), by
 /// [`precompile`]: whether it was translated now.
 pub fn warm_shader(container: &[u8]) -> Result<bool, String> {

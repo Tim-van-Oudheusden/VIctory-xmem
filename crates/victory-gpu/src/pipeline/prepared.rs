@@ -43,6 +43,26 @@ fn path(dir: &Path, key: &str) -> PathBuf {
     root(dir).join(&key[..2]).join(format!("{key}.pso"))
 }
 
+/// The folders of pipelines prepared under other keys than this build's
+/// (another Mesa, another revision), the newest first.
+pub(super) fn others(dir: &Path) -> Vec<PathBuf> {
+    let current = root(dir);
+    let mut old: Vec<_> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| {
+            e.file_name()
+                .to_str()
+                .is_some_and(|s| s.starts_with("native-"))
+                && e.path() != current
+                && e.file_type().is_ok_and(|t| t.is_dir())
+        })
+        .collect();
+    old.sort_by_key(|e| std::cmp::Reverse(e.metadata().ok().and_then(|m| m.modified().ok())));
+    old.into_iter().map(|e| e.path()).collect()
+}
+
 pub(super) fn inventory(dir: &Path) -> HashSet<String> {
     let mut found = HashSet::new();
     for sub in std::fs::read_dir(root(dir)).into_iter().flatten().flatten() {
@@ -262,23 +282,7 @@ pub(super) fn pipeline(
         }
         tracing::warn!(name, "native pipeline rejected; rebuilding");
     }
-    let others = OTHER.get_or_init(|| {
-        let current = root(&dir);
-        let mut old: Vec<_> = std::fs::read_dir(&dir)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter(|e| {
-                e.file_name()
-                    .to_str()
-                    .is_some_and(|s| s.starts_with("native-"))
-                    && e.path() != current
-                    && e.file_type().is_ok_and(|t| t.is_dir())
-            })
-            .collect();
-        old.sort_by_key(|e| std::cmp::Reverse(e.metadata().ok().and_then(|m| m.modified().ok())));
-        old.into_iter().map(|e| e.path()).collect()
-    });
+    let others = OTHER.get_or_init(|| others(&dir));
     for other in others {
         let old = other.join(&key[..2]).join(path.file_name().unwrap());
         let Ok(file) = std::fs::read(&old) else {
