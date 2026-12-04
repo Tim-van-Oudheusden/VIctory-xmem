@@ -2190,6 +2190,20 @@ fn one_execute() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_ONE_EXECUTE").is_none_or(|v| v != "0"))
 }
 
+/// The list that brings host copies in the card's memory up to date before
+/// a flight (`Host::card_before`) goes ahead of the flight's lists in their
+/// call, with a barrier at its end, where it had a call of its own: every
+/// call drains the card ([`one_execute`]), and a flight that changed such a
+/// copy made two. On unless `VICTORY_CARD_COPIES_JOINED=0`.
+fn card_copies_joined() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on_unless_zero("VICTORY_CARD_COPIES_JOINED"))
+}
+
+/// Since the last frame line: lists of [`card_copies_joined`] sent in a
+/// flight's call.
+static CARD_JOINED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Since the last frame-rate line: `ExecuteCommandLists` calls of the host,
 /// and joints sent in place of calls ([`one_execute`]).
 static EXECUTES: [std::sync::atomic::AtomicU64; 2] =
@@ -3106,6 +3120,9 @@ struct CardPlan {
     _synced: Vec<std::sync::Arc<crate::shadow::Shadow>>,
     /// The list of ours the plan recorded, given back by `Host::card_done`.
     list: Prelude,
+    /// Not sent yet: it goes ahead of the submission's lists, in their call
+    /// ([`card_copies_joined`]).
+    joined: bool,
     /// With [`send`]: the memory its sends come from.
     sends: Option<send::Memory>,
 }
@@ -4227,10 +4244,12 @@ fn late_line(frames: f64) {
         ms[WHY_FENCE],
     );
     let [calls, joints] = [0, 1].map(|i| EXECUTES[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    let card_joined = CARD_JOINED.swap(0, Ordering::Relaxed) as f64 / frames;
     let [full, alias, prelude] =
         [0, 1, 2].map(|i| HOST_BARRIERS[i].swap(0, Ordering::Relaxed) as f64 / frames);
     tracing::info!(
-        "ExecuteCommandLists calls per frame: {calls:.1} (joints in place of calls {joints:.1}, VICTORY_ONE_EXECUTE {}); \
+        "ExecuteCommandLists calls per frame: {calls:.1} (joints in place of calls {joints:.1}, VICTORY_ONE_EXECUTE {}; \
+         card copies sent in a flight's call {card_joined:.1}); \
          host barriers per frame: full waits {full:.1} (joints among them), alias buffer transitions {alias:.1}, \
          prelude transitions {prelude:.1}",
         if one_execute() { "on" } else { "off" },
@@ -4748,7 +4767,11 @@ impl Host {
     /// the last submission goes to their card side (a list of ours, run
     /// now; the submission's lists follow it on the queue). `None` if there
     /// is nothing to do.
-    fn card_before(&self) -> Option<CardPlan> {
+    ///
+    /// With `join` ([`card_copies_joined`]) the list is not sent: it ends in
+    /// a barrier that makes what it wrote seen by every later step, and goes
+    /// ahead of the submission's lists in their call (`CardPlan::joined`).
+    fn card_before(&self, join: bool) -> Option<CardPlan> {
         let gathering = crate::timeline::span("copies in the card's memory: what changed");
         let dirty = crate::shadow::card_dirty();
         gathering.end();
@@ -4771,7 +4794,7 @@ impl Host {
         // submission that was waited for, and came back after that);
         // live buffers, and the ranges lie in them.
         let recorded = unsafe {
-            (|| -> windows::core::Result<()> {
+            (|| -> windows::core::Result<bool> {
                 allocator.Reset()?;
                 list.Reset(allocator, None)?;
                 if let Some(own) = &own {
@@ -4798,19 +4821,40 @@ impl Host {
                     #[cfg(feature = "diagnostics")]
                     traffic::moved(traffic::UP, shadow.span(), ranges.iter().copied());
                 }
+                // Joined: a barrier of its own at its end, where a call of
+                // its own drained the card.
+                let joined = if join && crate::waits::precise() {
+                    list.cast::<ID3D12GraphicsCommandList7>().ok()
+                } else {
+                    None
+                };
+                if let Some(precise) = &joined {
+                    crate::waits::record(
+                        precise,
+                        &crate::waits::after(
+                            crate::waits::COMPUTE | crate::waits::COPIES | crate::waits::CLEARS,
+                        ),
+                    );
+                }
                 list.Close()?;
-                self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
-                EXECUTES[0].fetch_add(1, Ordering::Relaxed);
-                Ok(())
+                if joined.is_none() {
+                    self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                    EXECUTES[0].fetch_add(1, Ordering::Relaxed);
+                } else {
+                    CARD_JOINED.fetch_add(1, Ordering::Relaxed);
+                }
+                Ok(joined.is_some())
             })()
         };
-        if let Err(e) = recorded {
-            fail(format_args!(
+        let joined = match recorded {
+            Ok(joined) => joined,
+            Err(e) => fail(format_args!(
                 "host copies in the card's memory could not be brought up to date ({e})"
-            ));
-        }
+            )),
+        };
         Some(CardPlan {
             _synced: dirty.into_iter().map(|(shadow, _)| shadow).collect(),
+            joined,
             list: sync,
             sends: own.map(send::Own::memory),
         })
@@ -5273,7 +5317,15 @@ impl Host {
         stage.next("submit: copies in the card's memory");
         // Copies in the card's memory: what changed on their CPU side goes
         // up ahead of the lists.
-        let card = self.card_before();
+        // (Ahead of the lists in their call when they go to the direct queue
+        // in one call: `card_copies_joined`.)
+        let join =
+            late && one_execute() && card_copies_joined() && runs.iter().all(|r| r.made_as() != 2);
+        let card = self.card_before(join);
+        if let Some(plan) = card.as_ref().filter(|plan| plan.joined) {
+            lists.insert(0, plan.list.1.cast().ok());
+            firsts.iter_mut().for_each(|first| *first += 1);
+        }
         // The sends are taken: from here on the references hold what the
         // copies in the lists put.
         for (shadow, at, bytes) in batch.placed.drain(..) {
