@@ -1,0 +1,8 @@
+0fd7614bf0b5507e4d0dfb98b73cf8036b3ff641
+docs/BUILD.md
+docs/CONTROLS.md
+docs/DIAGNOSTICS.md
+docs/RT-PARITY.md
+docs/SETTINGS.md
+tools/rt-hit-parity.py
+update.sh
