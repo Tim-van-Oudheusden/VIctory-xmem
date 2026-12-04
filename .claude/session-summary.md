@@ -9,6 +9,21 @@ Format: date, what was worked on, outcome, open follow-ups in the order to take 
 
 ## Latest session
 
+- 2026-12-04, later: the plan "small GPU work and how to fill the card" is built on the branch `gpu-fill`
+  (off `main` at ac988f8, pushed, not on `main`), section 19 of the record. All of it on by default with a
+  switch each (README): the host's own waits narrowed to what ran, clamps renewed in their pass and single
+  CPU-written records clamped at submission, the title's compute lists on a host compute queue
+  (`VICTORY_COMPUTE_QUEUE`, `verify` for the order of one queue), the slot hint in the records' second half
+  (a new records revision: `./run.sh shaders`, then `warm`), the card-copy list in the flight's call, the
+  floor's `D` rows and `tools/shader-census.py`. Not built, with the reasons in the record: B9 (re-uploads
+  on the copy queue), C2, D's direct dispatches, E (waits for the census). Built and checked only as a
+  Windows-target `cargo check` and `victory-shader`'s tests on Linux: nothing was built for Windows, run, or
+  tested under Wine. Open, in order: build and the test suites (known failures only); the card test; the
+  floor's `D` rows; `shaders` and `warm`; one run against `play-20261204-002052` with section 19's table;
+  the census. The compute queue's gain is bounded by section 10's turns (13 a frame). Gotchas: never run
+  `cargo fmt` over the tree (it reformats files that are not formatted); the branch's first four commits
+  are titled `gpu:` and not in Conventional Commits form (pushed before it was noticed; a force push was not
+  made): their new defaults are in the docs commit's footer.
 - 2026-12-04: upstream's fourth round is on `main` and pushed (the branch `upstream-1204` is gone), section
   18 of the record. `origin/main` went 842767a to 1152b9c, 73 commits; 26 are picked with `-x`: input, the
   DualSense additions, the menu in sections with `F10`, HDR (`VICTORY_HDR=1`), the first-run flow, the warm

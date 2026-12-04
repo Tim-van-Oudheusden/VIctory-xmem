@@ -423,6 +423,20 @@ VICTORY_FRAME_INTERVAL_MS=10
 | `VICTORY_GLASS_DITHER_OFF=1`, `VICTORY_GLASS_DIRT_OPACITY=0.4`, `VICTORY_KILL_CONTINUE=1` | House window glass: no stripes that blink every other frame, no grey drips, no frosted-glass lines. Each changes the shader cache key. Off by default |
 | `VICTORY_WARM_JOBS=<n>`, `VICTORY_WARM_SYNC=1` | Processes that prepare pipelines (half the processors, at most 16; lower it if preparing stalls); sync each prepared file to the disk as before |
 | `VICTORY_KEEP_HOST_BUFFERS=1` | Off by default, experimental. Command memory of the host's lists is kept instead of made again after 60 s, while the card's memory is within its budget: fewer buffers made and closed in the driver while playing. Not measured on the test machine |
+| `VICTORY_COMPUTE_QUEUE=0` | The title's compute lists run on the direct queue between the draws, as before. By default they go to a compute queue of the host and run beside the draws, waiting for them on the card only where the title waits for a value; a list that needs what only a direct list does sends them back to the direct queue for the rest of the run (the log says why). `verify`: the compute queue, in the order of one queue. Not measured on the test machine |
+| `VICTORY_NAMED_BARRIERS=0` | A title barrier group that names copies, resolves, clears or "all" is a legacy UAV barrier again. By default it is one precise barrier naming them |
+| `VICTORY_PRECISE_COPIES=0` | A copy of the host's own between the title's work waits for everything, before and after, as before. By default it waits only for what ran since the last wait |
+| `VICTORY_JOINTS_BY_KIND=0` | A joint after the title's compute lists waits for everything, as before. By default it waits for compute, copies and clears, and draws sent before it go on |
+| `VICTORY_RENEW_IN_PASS=0` | A list's clamp budget is renewed by a dispatch and a wait of its own, as before. By default the list's first clamp pass renews it |
+| `VICTORY_BATCH_FINAL=0` | A batch of indirect clamps ends at every title barrier group that stores, as before. Now on by default: it ends where the title names its arguments final |
+| `VICTORY_ALIAS_BARRIERS=0` | The buffer an alias copy goes through is moved by three state transitions, as before. By default two copy-only buffer barriers order it |
+| `VICTORY_AMBIENT_PRECISE=0` | The ambient stand-in's barriers are legacy UAV barriers, as before |
+| `VICTORY_ARENA_BARRIERS=0` | The arena pass has a barrier after every job, as before. By default one before its jobs, one after, and one between two jobs only on the same page |
+| `VICTORY_SKIP_SAME_CONSTANTS=0` | Root constants are set at every bind, as before. By default not when they equal those set for the parameter on the same root signature |
+| `VICTORY_CPU_CLAMP=0` | Every indirect record is clamped by a pass on the card, as before. By default a single record the processor wrote is clamped on the processor at submission |
+| `VICTORY_CARD_COPIES_JOINED=0` | The list that brings host copies in the card's memory up to date before a submission is a call of its own, as before. By default it goes in the submission's call |
+| `VICTORY_SLOT_HINT=0` | A shader finds a view's slot by the two probes of the table of slots, as before. By default it takes the slot the host wrote beside the record in its copy of the view heap when the record's key matches. Changes the shader cache key |
+| `VICTORY_BLOCK_HANDLES=0` | A shader works out the view of a chunk of title memory at every access, as before. By default once per block for one address. Changes the shader cache key |
 | `VICTORY_BENCH=rt`, `VICTORY_BENCH=nort` | A benchmark run with fixed settings (4K, FSR quality, ray tracing on or off) that closes itself after `VICTORY_BENCH_MINUTES` (5); results in `local/benchmark/`. The `F1` menu's benchmark rows start the same run |
 | `VICTORY_KEYS_FILE=<file>` | Diagnostics build: holds the keys the file names, to drive a running game from a shell |
 | `VICTORY_DSP_DUMP=1` | Saves each distinct impulse response the game hands the audio DSP (phone and radio voices, reverbs) to `local/dsp/`, for `tools/dsp-ir.py` to work out their layout |

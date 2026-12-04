@@ -3223,3 +3223,137 @@ Beside that run (`play-20261204-002052`), walk / drive (the 10 s lines of the dr
 - No copy of a second and more, no gap over 1.4 s between `stats: clock` lines (1.10 s at the most).
 - Stays as upstream has it: in the tree, off by default. Not shown to gain here in one run; what would
   show it is the count of holds over 60 ms across several sessions, which is not worth sessions of its own.
+
+## 19. Filling the card: the small work of the host's own (branch `gpu-fill`)
+
+The plan: "VIctory: small GPU work and how to fill the card" (claude.ai doc of 2026-12-04, read against
+`research-weak-points` and this record). Its point: the frame is about 12,000 small pieces on one direct
+queue, and around the title's 830 waits a frame the host adds waits and calls of its own: 169 clamp passes,
+93 to 115 full waits of placed copies and joints, 80 alias copies, about 40 preludes, 18 to 20 calls. Each
+of those drains a card that the title keeps busy with heavy shaders; the title's async compute, which the
+console overlaps with drawing, waits behind the draws. Built here, all of it on by default, each with a
+switch that puts back what was (README, "All settings"). Nothing of it was built for Windows, run or
+measured: what it should do is written down as the run's expectations.
+
+### Built, stage 0: what the run will need to say (commit 8daf015 and the lines in the others)
+
+- The floor test's `D` rows (`indirect/floor.rs`, `drain_rows`): a mesh draw, a dispatch of one group and
+  one wait of each kind of ours, so each kind's cost with draws in flight is a figure.
+- `tools/shader-census.py`: registers, spills and waves per SIMD of every translated pipeline as RADV
+  compiled it (`RADV_DEBUG=shaders,shaderstats` over `victory translate --pipelines`), worst first, beside
+  the console program's register count. The heavy-shader side of the plan (E) starts from it.
+- Frame lines: "waits of ours per frame" (narrow placed-copy waits by what they named, joints by kind,
+  renewals in a pass and by a dispatch, constants left out, scatter dispatches, arena jobs and barriers,
+  records clamped on the CPU and turned down), "host compute queue per frame", and in the records line the
+  slot hints written.
+
+### Built, stage 1: the host's own waits narrowed to what ran (commits 6c33d38, 3bddc97)
+
+- A host list keeps what ran since its last wait (`HostList::ran`, `since_wait`: compute, draws, copies,
+  clears); a title barrier group or a wait of ours clears what it waited for.
+- Placed copies: before, a precise barrier for what ran and copies; after, copy to every later step. They
+  were two to four full waits each (`host/place.rs`, `VICTORY_PRECISE_COPIES`).
+- A joint after a part of title compute lists waits for compute, copies and clears only: draws sent
+  before it go on (`joint`, `VICTORY_JOINTS_BY_KIND`).
+- Title barrier groups naming copies, resolves, clears or "all" are one precise barrier naming them, not
+  a legacy UAV barrier (`waits.rs`, `VICTORY_NAMED_BARRIERS`).
+- Clamps: a list's first scan pass renews the budget itself, so no renewal dispatch and wait
+  (`VICTORY_RENEW_IN_PASS`); a batch ends only where the title names arguments final, now on by default
+  (`VICTORY_BATCH_FINAL=0` puts back the end at every storing group); a single record without a count that
+  the processor wrote is clamped on the processor at submission, no pass at all (`draw.rs`,
+  `cpu_clamped`, `VICTORY_CPU_CLAMP`).
+- Alias copies: two copy-only buffer barriers in place of three transitions (`VICTORY_ALIAS_BARRIERS`).
+  The ambient stand-in's mean: one group of 256 with a reduction, precise barriers
+  (`VICTORY_AMBIENT_PRECISE`). The arena pass: a barrier before and after its jobs, and between two only on
+  the same page (`VICTORY_ARENA_BARRIERS`). Root constants equal to those set are not set again
+  (`VICTORY_SKIP_SAME_CONSTANTS`).
+
+### Built, stage 2: the title's compute lists on a compute queue of the host (commit d32a433)
+
+- A title compute list is recorded into a host list made for the compute queue (`host::made_for`), with
+  barriers and states that queue has (`waits::after_on`, `host::COMPUTE_STATES`). What only a direct list
+  does (a depth texture's colour twin, a plane pass, a state outside the compute set) sends the title's
+  compute lists back to direct lists for the rest of the run, and the log says what asked
+  (`compute_fallback`).
+- Flights keep one numbering. The direct queue signals the host's fence, the compute queue its own;
+  `Host::completed_through` and `wait_through` say which flights are done across both, and preludes,
+  retired objects and image fences use them. The relay lands flights in order, each on its queue's fence
+  (`landable_by`).
+- A compute flight's preludes go to the direct queue, which then signals a fence the compute queue waits
+  for: the flight runs behind everything sent to the direct queue before it (the host copies brought up to
+  date for it among that) and beside what is sent after. A later part's preludes wait for the parts before.
+- The direct queue waits for the compute queue on the card only where the title asked, at a wait for a
+  memory value (`HostList::after_value`, marked in `queue::behind::jobs_of`). A submission with lists of
+  both kinds goes run by run, each waiting for the one before (`send_switching`).
+- `VICTORY_COMPUTE_QUEUE=0`: as before; `verify`: the compute queue, but the direct queue waits for each
+  compute flight (the order of one queue, with the lists of two): a picture that is wrong with the default
+  and right with `verify` is an order the title did not ask for and the host was giving it.
+- [inference] The card clock of the frame line (`card_sent`) signals on the direct queue only: its idle
+  figure is the direct queue's.
+- What bounds it, read before it was built: section 10 ("The title's queues take turns") took this off the
+  list. The queues take turns about 13 times a frame through value waits in the title's lists, so the
+  compute queue overlaps only what the direct queue does between the write that starts a compute run and
+  its own wait for it: at most the compute queues' 2.7 ms a frame, and that stretch was never measured.
+  Built anyway at the user's word (implement the whole plan). The frame line's last figure, direct flights
+  sent while a compute flight was in the air, is the count section 10 asked for to open it again.
+
+### Built, stage 3: a shorter chain in every translated shader (commit 393723b)
+
+- C1, the slot hint. The host writes, in its copy of the title's view heap on the card and in the round
+  that copies the record, the record's slot and key words into the record's second half (bytes 16 to 31;
+  read: nothing read or wrote them; the title's own memory never gets them). The slot is held by the
+  record's cell, and a slot let go goes to another key only after `REST` rounds unnamed. A shader loads
+  both halves of the line at once, takes the slot when the key words match, and runs the two probes of the
+  table of slots only where they do not (`record_slot`; the branch is the bitcode writer's `shortcut`,
+  which had no user). One dependent load less for every view picked from the heap whose record is in the
+  copy; records read in title memory take the probes as before. `VICTORY_SLOT_HINT`.
+- C3: the view of a chunk of title memory is worked out once per block for one address
+  (`address_handle`, `VICTORY_BLOCK_HANDLES`).
+- `RECORDS_REVISION` 9 to 10: every shader translated with records is translated again, and every
+  pipeline made again (`./run.sh shaders`, then `warm`).
+
+### Built, B10: the card-copy list in the flight's call (commit 9769862)
+
+A flight that changed a host copy in the card's memory went out in two calls, and every call drains the
+card on this stack. The list that brings the copies up to date now ends in a barrier of its own and goes
+ahead of the flight's lists in their call (`card_before`, `VICTORY_CARD_COPIES_JOINED`). The rest of
+"one call per flight" was already there (`VICTORY_ONE_EXECUTE`, joints).
+
+### Not built, and why
+
+- B9, re-uploads on the copy queue. Read: a texture is read through the view heap by any shader, and no
+  list records that it reads it, so the host does not know when the card is done with a texture's old
+  contents. A re-upload on another queue then either races the frames in the air that still read them, or
+  waits for every flight before it while the next waits for it: the direct queue stands for the copy as it
+  does now, plus the queues' hand-over [inference]. It needs a texture's last reading flight or a second
+  host copy to fill while the first is read; neither is here.
+- C2, resolved records for bound tables. With C1 a view picked from the heap is one load (both halves of
+  the record, side by side) before its descriptor, which is what C2 was for. C2 adds a root view to every
+  root signature that reads a table and a ring written at every bind; left out until a run shows the probes
+  still cost (the slot hints line against the records told).
+- D's second step, records the CPU wrote run as direct `Dispatch`: they are clamped at submission, after the
+  list is recorded (`defer_host_read`), so the list cannot hold a direct call for them.
+- E, the heavy shaders: what to change waits for the census.
+
+### Checked
+
+- Windows-target `cargo check` (std built from source, no MSVC) of `victory-gpu` with and without
+  diagnostics and tests, `victory-shader` with tests, and the workspace.
+- `victory-shader`'s tests on Linux: 277 passed; they now check after every translation that the code is in
+  SSA form (`Module::check_ssa`). `records_slot_with_and_without_its_hint` (run alone: it sets the records
+  for the process) translates a heap texture with the hint and without, in title memory and in the copy;
+  with a select read after the branch on purpose, the check catches it.
+- Not built for Windows, not run, no `victory-gpu` tests run, `dxil.dll` not run on the new code.
+
+### What the run should show
+
+After `./run.sh shaders` and `warm`, with `run.conf` as it is, beside `play-20261204-002052`, walk / drive:
+
+| Figure | Expected |
+|---|---|
+| frame time at 9,500 draws | down: by part of what the host's drains cost; how much is what this run measures |
+| "waits of ours per frame" | narrow placed-copy waits in place of most of the 93 to 115 full waits; clamp renewals in a pass; records clamped on the CPU of the order of the title's single records |
+| "host compute queue per frame" | flights each frame; the direct queue's waits for it about 12 a frame (section 10's waits in direct lists for a value a compute list wrote); fallback not said (said: its reason names what to move next); direct flights beside a compute flight: the stretch section 10 did not measure. Frame time from it: at most 2.7 ms down, likely far less [inference] |
+| ExecuteCommandLists calls per frame | down by the flights that changed host copies in the card's memory (card copies sent in a flight's call) |
+| records line, slot hints written | about the records told in a round; frame time of view-heavy passes down [inference] |
+| the picture | the same. Wrong and right with a switch at 0: that switch's step, or `VICTORY_COMPUTE_QUEUE=verify` for the queue's order |
