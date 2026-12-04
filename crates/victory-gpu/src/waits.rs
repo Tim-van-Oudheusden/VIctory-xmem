@@ -7,6 +7,15 @@ pub(crate) const SHADERS: u8 = COMPUTE | DRAWS;
 const UNNAMED: u8 = 4;
 /// A barrier of the group names indirect arguments final ([`finals`]).
 const FINAL: u8 = 8;
+/// What a group waits for beside shaders, when [`named_more`] is on: copies
+/// and resolves, clears of unordered-access views, and everything (the
+/// group's sync names "all"). Before, a group with any of these was
+/// unnamed and went to the list as a legacy UAV barrier.
+pub(crate) const COPIES: u8 = 16;
+pub(crate) const CLEARS: u8 = 32;
+pub(crate) const EVERY: u8 = 64;
+/// Every bit [`after`] reads.
+const WAITS: u8 = SHADERS | COPIES | CLEARS | EVERY;
 
 const GLOBAL: u32 = 0;
 const TEXTURE: u32 = 1;
@@ -75,7 +84,7 @@ impl Asked {
     }
 
     pub(crate) fn from_word(word: u64) -> Asked {
-        Asked(word as u8 & (SHADERS | UNNAMED | FINAL))
+        Asked(word as u8 & (WAITS | UNNAMED | FINAL))
     }
 
     /// Whether the group names indirect arguments final: a barrier of a
@@ -86,8 +95,16 @@ impl Asked {
         self.0 & (FINAL | UNNAMED) != 0
     }
 
+    /// The shader stages the group waits for (what ends a batch of
+    /// clamps, `crate::draw::State::group_synced`).
     pub(crate) fn stages(self) -> u8 {
         self.0 & SHADERS
+    }
+
+    /// What [`after`] is given for the group: its shader stages, and the
+    /// copies, clears or everything it names ([`named_more`]).
+    pub(crate) fn waits(self) -> u8 {
+        self.0 & WAITS
     }
 
     pub(crate) fn named(self) -> bool {
@@ -132,10 +149,29 @@ fn waited(kind: u32, scope: Scope) -> u8 {
             return 0;
         }
     }
-    if scope.sync_before & !(DRAWING | COMPUTING | SHADING) != 0 {
+    // Copy and resolve, clear of an unordered-access view, all.
+    const COPYING: u32 = 0x200 | 0x400;
+    const CLEARING: u32 = 0x8000;
+    const ALL_SYNC: u32 = 0x1;
+    let named = DRAWING | COMPUTING | SHADING;
+    let more = if named_more() {
+        COPYING | CLEARING | ALL_SYNC
+    } else {
+        0
+    };
+    if scope.sync_before & !(named | more) != 0 {
         return SHADERS | UNNAMED;
     }
     let mut stages = 0;
+    if scope.sync_before & ALL_SYNC & more != 0 {
+        stages |= SHADERS | COPIES | CLEARS | EVERY;
+    }
+    if scope.sync_before & COPYING & more != 0 {
+        stages |= COPIES;
+    }
+    if scope.sync_before & CLEARING & more != 0 {
+        stages |= CLEARS;
+    }
     if scope.sync_before & (COMPUTING | SHADING) != 0 {
         stages |= COMPUTE;
     }
@@ -143,6 +179,16 @@ fn waited(kind: u32, scope: Scope) -> u8 {
         stages |= DRAWS;
     }
     stages
+}
+
+/// Whether a title barrier group whose sync names copies, resolves, clears of
+/// unordered-access views or everything is recorded as one precise barrier
+/// that names them ([`after`]), not as a legacy UAV barrier: on unless
+/// `VICTORY_NAMED_BARRIERS=0`. On the floor a legacy UAV barrier costs 0.75
+/// microseconds a dispatch against 0.44 for a precise one (`indirect::floor`).
+pub(crate) fn named_more() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_NAMED_BARRIERS").is_none_or(|v| v != "0"))
 }
 
 #[cfg(windows)]
@@ -167,17 +213,41 @@ pub(crate) fn precise() -> bool {
 #[cfg(windows)]
 pub(crate) fn after(stages: u8) -> D3D12_GLOBAL_BARRIER {
     let mut before = 0;
+    let mut access_before = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0;
+    let mut sync_after = D3D12_BARRIER_SYNC_ALL_SHADING.0;
+    let mut access_after = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0;
     if stages & COMPUTE != 0 {
         before |= D3D12_BARRIER_SYNC_COMPUTE_SHADING.0;
     }
     if stages & DRAWS != 0 {
         before |= D3D12_BARRIER_SYNC_VERTEX_SHADING.0 | D3D12_BARRIER_SYNC_PIXEL_SHADING.0;
     }
+    if stages & CLEARS != 0 {
+        before |= D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0;
+        sync_after |= D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0;
+    }
+    if stages & (COPIES | EVERY) != 0 {
+        // What a copy or resolve wrote is read by any later step, and a
+        // later copy may overwrite what shaders read.
+        before |= D3D12_BARRIER_SYNC_COPY.0 | D3D12_BARRIER_SYNC_RESOLVE.0;
+        access_before |= D3D12_BARRIER_ACCESS_COPY_DEST.0 | D3D12_BARRIER_ACCESS_RESOLVE_DEST.0;
+        sync_after = D3D12_BARRIER_SYNC_ALL.0;
+        access_after |= D3D12_BARRIER_ACCESS_COPY_SOURCE.0
+            | D3D12_BARRIER_ACCESS_COPY_DEST.0
+            | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0
+            | D3D12_BARRIER_ACCESS_CONSTANT_BUFFER.0
+            | D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0
+            | D3D12_BARRIER_ACCESS_VERTEX_BUFFER.0
+            | D3D12_BARRIER_ACCESS_INDEX_BUFFER.0;
+    }
+    if stages & EVERY != 0 {
+        before = D3D12_BARRIER_SYNC_ALL.0;
+    }
     D3D12_GLOBAL_BARRIER {
         SyncBefore: D3D12_BARRIER_SYNC(before),
-        SyncAfter: D3D12_BARRIER_SYNC_ALL_SHADING,
-        AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-        AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+        SyncAfter: D3D12_BARRIER_SYNC(sync_after),
+        AccessBefore: D3D12_BARRIER_ACCESS(access_before),
+        AccessAfter: D3D12_BARRIER_ACCESS(access_after),
     }
 }
 
@@ -187,6 +257,20 @@ pub(crate) const CLAMPED: D3D12_GLOBAL_BARRIER = D3D12_GLOBAL_BARRIER {
     SyncAfter: D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
     AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
     AccessAfter: D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
+};
+
+/// [`CLAMPED`] after a clamp pass that renewed the list's budget: later
+/// passes, which charge it, wait for the renewal too.
+#[cfg(windows)]
+pub(crate) const CLAMPED_RENEWED: D3D12_GLOBAL_BARRIER = D3D12_GLOBAL_BARRIER {
+    SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+    SyncAfter: D3D12_BARRIER_SYNC(
+        D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0 | D3D12_BARRIER_SYNC_COMPUTE_SHADING.0,
+    ),
+    AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+    AccessAfter: D3D12_BARRIER_ACCESS(
+        D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0 | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0,
+    ),
 };
 
 #[cfg(windows)]

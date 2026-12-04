@@ -15,6 +15,11 @@ pub(crate) fn on(name: &str) -> bool {
     value_is_on(std::env::var_os(name).as_deref())
 }
 
+/// Whether a switch that is on by default stays on: only `0` turns it off.
+pub(crate) fn on_unless_zero(name: &str) -> bool {
+    std::env::var_os(name).is_none_or(|v| v != "0")
+}
+
 #[cfg(test)]
 mod tests {
     use super::value_is_on;

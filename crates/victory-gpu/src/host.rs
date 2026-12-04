@@ -1021,7 +1021,7 @@ pub(crate) fn run_joined(host: &Host, lists: Vec<Option<ID3D12CommandList>>, cut
     let mut pooled = Vec::new();
     let joints: Vec<Option<ID3D12CommandList>> = cuts
         .iter()
-        .map(|_| joint(host, &mut pooled).map(Some))
+        .map(|_| joint(host, &mut pooled, false).map(Some))
         .collect::<Option<Vec<_>>>()
         .expect("joints are recorded");
     // SAFETY: a queue and fence of our own; closed lists.
@@ -1306,6 +1306,18 @@ pub(crate) struct HostList {
     #[cfg(feature = "diagnostics")]
     pub(crate) gpuvm: Mutex<crate::gpuvm::Uses>,
     pub(crate) arena_uses: std::sync::atomic::AtomicBool,
+    /// What ran in the list since its last wait: shader stages and copies
+    /// (`crate::waits` bits), so a wait of ours names only those
+    /// ([`HostList::since_wait`]). All of them at the list's start: lists of
+    /// one call follow each other with no wait between.
+    ran: std::sync::atomic::AtomicU8,
+    /// The kind of the title list the host list records for now (D3D12's
+    /// numbering: 0 direct, 2 compute, 3 copy), set when it is given to one
+    /// ([`HostList::for_title`]).
+    title_kind: std::sync::atomic::AtomicU8,
+    /// The D3D12 type the list was made as (0 direct, 2 compute): what
+    /// queue it may be sent to.
+    made_as: u8,
     allocator: Mutex<Aged>,
     /// With barriers held and joined (`rec`).
     pub(crate) list: rec::Rec,
@@ -1368,6 +1380,117 @@ pub(crate) struct HostList {
     /// data without marker texts), with the host GPU range a copy reads.
     #[cfg(feature = "diagnostics")]
     notes: std::sync::Arc<Mutex<Vec<Note>>>,
+}
+
+/// Whether the title's compute lists run on a host compute queue of their
+/// own ([`Host::compute`]), beside the direct queue: on unless
+/// `VICTORY_COMPUTE_QUEUE=0`. `VICTORY_COMPUTE_QUEUE=verify` makes them as
+/// for that queue and sends them to the direct queue, in line, as before.
+pub(crate) fn compute_queue_on() -> bool {
+    !matches!(compute_queue_mode(), ComputeQueue::Off)
+}
+
+/// What `VICTORY_COMPUTE_QUEUE` asks for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ComputeQueue {
+    /// Every list on the direct queue, made as direct lists.
+    Off,
+    /// The title's compute lists made as compute lists and sent to the
+    /// direct queue in line: what changes in recording, without two queues.
+    Verify,
+    /// The title's compute lists on the host compute queue.
+    On,
+}
+
+pub(crate) fn compute_queue_mode() -> ComputeQueue {
+    static MODE: OnceLock<ComputeQueue> = OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_COMPUTE_QUEUE").as_deref() {
+        Ok("0") => ComputeQueue::Off,
+        Ok("verify") => ComputeQueue::Verify,
+        _ => ComputeQueue::On,
+    })
+}
+
+/// The D3D12 type a host list for a title list of `kind` is made as: a
+/// compute list for a title compute list when [`compute_queue_on`], else a
+/// direct list.
+pub(crate) fn made_for(kind: u32) -> u8 {
+    if kind == 2 && compute_queue_on() {
+        2
+    } else {
+        0
+    }
+}
+
+/// What a list counts as run before its first wait ([`HostList::since_wait`]).
+const RAN_AT_START: u8 = crate::waits::SHADERS | crate::waits::COPIES;
+
+impl HostList {
+    /// `stages` (`crate::waits` bits) ran in the list.
+    pub(crate) fn ran(&self, stages: u8) {
+        self.ran.fetch_or(stages, Ordering::Relaxed);
+    }
+
+    /// A wait for `stages` was recorded: what ran there before it is done.
+    pub(crate) fn waited(&self, stages: u8) {
+        let mut done = stages;
+        if stages & crate::waits::EVERY != 0 {
+            done = RAN_AT_START;
+        }
+        self.ran.fetch_and(!done, Ordering::Relaxed);
+    }
+
+    /// The host list records for a title list of `kind` from now on.
+    pub(crate) fn for_title(&self, kind: u32) {
+        self.title_kind
+            .store(kind.min(255) as u8, Ordering::Relaxed);
+    }
+
+    /// Whether it records for a title compute list.
+    pub(crate) fn title_compute(&self) -> bool {
+        self.title_kind.load(Ordering::Relaxed) == 2
+    }
+
+    /// The D3D12 type it was made as: 0 direct, 2 compute.
+    pub(crate) fn made_as(&self) -> u8 {
+        self.made_as
+    }
+
+    /// What ran in the list since its last wait, as `crate::waits` bits:
+    /// what a wait of ours must name, for writes before it and for reads a
+    /// write after it must not overtake.
+    pub(crate) fn since_wait(&self) -> u8 {
+        self.ran.load(Ordering::Relaxed)
+    }
+}
+
+/// The step that takes the clamp's notes from a list's mapped budget words
+/// at `at` and zeroes them, at submission. The words after the budget hold
+/// what the clamp noted about the list's last run (mesh dispatches: the
+/// largest group count asked for, the groups asked in all; the records
+/// refused, the largest cost; mesh records with y or z at 0, dispatch
+/// records of no group; with the card's copy, as its renewal or the list's
+/// end copied them here).
+fn take_notes(at: usize) -> Box<dyn Fn() + Send> {
+    // SAFETY: the list's own mapped words, written before it runs.
+    Box::new(move || unsafe {
+        let words = at as *mut u32;
+        let (largest, all) = (words.add(1).read_volatile(), words.add(2).read_volatile());
+        MESH_GROUPS[0].fetch_max(u64::from(largest), Ordering::Relaxed);
+        MESH_GROUPS[1].fetch_add(u64::from(all), Ordering::Relaxed);
+        let (refused, biggest) = (words.add(3).read_volatile(), words.add(4).read_volatile());
+        BUDGET_NOTES[0].fetch_add(u64::from(refused), Ordering::Relaxed);
+        BUDGET_NOTES[1].fetch_max(u64::from(biggest), Ordering::Relaxed);
+        for (k, note) in CLAMP_NOTES.iter().enumerate() {
+            note.fetch_add(
+                u64::from(words.add(5 + k).read_volatile()),
+                Ordering::Relaxed,
+            );
+        }
+        for k in 0..7 {
+            words.add(k).write_volatile(0);
+        }
+    })
 }
 
 /// A list's prelude: an allocator and a closed list.
@@ -1442,6 +1565,15 @@ pub(crate) fn card_over_budget_lately() -> bool {
 }
 
 fn allocator_refresh(slot: &mut Aged, count: &std::sync::atomic::AtomicU64) -> bool {
+    allocator_refresh_of(slot, count, D3D12_COMMAND_LIST_TYPE_DIRECT)
+}
+
+/// As [`allocator_refresh`], for an allocator of list type `made`.
+fn allocator_refresh_of(
+    slot: &mut Aged,
+    count: &std::sync::atomic::AtomicU64,
+    made: D3D12_COMMAND_LIST_TYPE,
+) -> bool {
     let now = now_ms();
     let age = now.saturating_sub(slot.1);
     if age < ALLOCATOR_TRIM * 1000 {
@@ -1458,10 +1590,8 @@ fn allocator_refresh(slot: &mut Aged, count: &std::sync::atomic::AtomicU64) -> b
     let Some(host) = host() else {
         return false;
     };
-    let made: windows::core::Result<ID3D12CommandAllocator> = unsafe {
-        host.device
-            .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
-    };
+    let made: windows::core::Result<ID3D12CommandAllocator> =
+        unsafe { host.device.CreateCommandAllocator(made) };
     match made {
         Ok(fresh) => {
             let old = std::mem::replace(slot, (fresh, now));
@@ -1682,7 +1812,7 @@ pub(crate) static HOST_BARRIERS: [std::sync::atomic::AtomicU64; 3] =
 /// used in a later part is then moved before the earlier parts run, which is
 /// safe because no host memory is given to another resource while a frame
 /// may still use it (`crate::pool`).
-fn joint(host: &Host, pooled: &mut Vec<Pooled>) -> Option<ID3D12CommandList> {
+fn joint(host: &Host, pooled: &mut Vec<Pooled>, compute_before: bool) -> Option<ID3D12CommandList> {
     let taken = take_prelude(host)?;
     // SAFETY: a pooled list whose last submission has finished
     // (`take_prelude`), reset on its own allocator.
@@ -1691,7 +1821,25 @@ fn joint(host: &Host, pooled: &mut Vec<Pooled>) -> Option<ID3D12CommandList> {
             {
                 #[cfg(feature = "diagnostics")]
                 let _port = rtstamps::port(|| &taken.list, "port: joint");
-                place::wait_for_all(host, &taken.list);
+                // After a part of compute lists only, the part behind it
+                // waits for compute work, copies and clears: draws sent
+                // before that part keep running ([`joints_by_kind`]).
+                let precise = (compute_before && joints_by_kind())
+                    .then(|| taken.list.cast::<ID3D12GraphicsCommandList7>().ok())
+                    .flatten()
+                    .filter(|_| crate::waits::precise());
+                match precise {
+                    Some(precise) => {
+                        JOINTS_BY_KIND.fetch_add(1, Ordering::Relaxed);
+                        crate::waits::record(
+                            &precise,
+                            &crate::waits::after(
+                                crate::waits::COMPUTE | crate::waits::COPIES | crate::waits::CLEARS,
+                            ),
+                        );
+                    }
+                    None => place::wait_for_all(host, &taken.list),
+                }
             }
             #[cfg(feature = "diagnostics")]
             rtstamps::close(&taken.list);
@@ -1701,6 +1849,34 @@ fn joint(host: &Host, pooled: &mut Vec<Pooled>) -> Option<ID3D12CommandList> {
     let out = recorded.ok().and_then(|()| taken.list.cast().ok());
     pooled.push(taken);
     out
+}
+
+/// Whether a joint after a part made of the title's compute lists only
+/// waits for compute work, copies and clears, not for everything: on unless
+/// `VICTORY_JOINTS_BY_KIND=0`.
+fn joints_by_kind() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_JOINTS_BY_KIND").is_none_or(|v| v != "0"))
+}
+
+/// Since the last frame line: joints that waited for compute only.
+pub(crate) static JOINTS_BY_KIND: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// For each cut of `parts` (run indices, ascending), whether every run
+/// between the cut before it (or the first run) and it is a title compute
+/// list's ([`HostList::title_compute`]).
+fn compute_before_cuts(runs: &[&HostList], parts: &[usize]) -> Vec<bool> {
+    let mut from = 0;
+    parts
+        .iter()
+        .map(|&cut| {
+            let cut = cut.min(runs.len());
+            let all = from < cut && runs[from..cut].iter().all(|r| r.title_compute());
+            from = cut;
+            all
+        })
+        .collect()
 }
 
 /// `lists` with `joints[i]` before `lists[cuts[i]]`; `cuts` ascending, each
@@ -3594,6 +3770,26 @@ fn late_line(frames: f64) {
         if one_execute() { "on" } else { "off" },
     );
     {
+        let take = |c: &std::sync::atomic::AtomicU64| c.swap(0, Ordering::Relaxed) as f64 / frames;
+        let narrow = place::NARROW.each_ref().map(take);
+        let [renew_pass, renew_in] = crate::indirect::RENEWALS.each_ref().map(take);
+        let [scatters, arena_jobs, arena_waits] = [
+            &send::SCATTERS,
+            &crate::memory::card::JOBS_RECORDED,
+            &crate::memory::card::BARRIERS_RECORDED,
+        ]
+        .map(take);
+        tracing::info!(
+            "waits of ours per frame: before a placed copy {:.1} named copies only, {:.1} compute, {:.1} draws              (VICTORY_PRECISE_COPIES {}); joints that waited for compute only {:.1} (VICTORY_JOINTS_BY_KIND);              budget renewals by a pass of their own {renew_pass:.1}, by the list's first clamp pass {renew_in:.1};              root constants left out as set {:.0}; scatter dispatches of sends {scatters:.1}; arena jobs              {arena_jobs:.1} with {arena_waits:.1} barriers",
+            narrow[0],
+            narrow[1],
+            narrow[2],
+            if place::precise_copies() { "on" } else { "off" },
+            take(&JOINTS_BY_KIND),
+            take(&crate::draw::CONSTANTS_SKIPPED),
+        );
+    }
+    {
         let r: Vec<f64> = RELAY_STATS
             .iter()
             .map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames)
@@ -3665,8 +3861,6 @@ pub(crate) mod image_fence;
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) mod indirects;
 pub mod node_test;
-#[cfg(feature = "diagnostics")]
-pub(crate) mod tiles;
 mod panel;
 mod place;
 pub(crate) mod rec;
@@ -3679,6 +3873,8 @@ mod send;
 pub(crate) mod spans;
 #[cfg(feature = "diagnostics")]
 mod stamps;
+#[cfg(feature = "diagnostics")]
+pub(crate) mod tiles;
 #[cfg(feature = "diagnostics")]
 mod traffic;
 mod write_pages;
@@ -3887,11 +4083,17 @@ impl Host {
 
     /// A new list, open for recording.
     pub(crate) fn new_list(&self) -> windows::core::Result<HostList> {
+        self.new_list_of(0)
+    }
+
+    /// A host list made as D3D12 type `kind`: 0 direct, 2 compute (for the
+    /// host compute queue, [`compute_queue`]).
+    pub(crate) fn new_list_of(&self, kind: u8) -> windows::core::Result<HostList> {
         #[cfg(feature = "diagnostics")]
         let started = crate::clock::Instant::now();
         #[cfg(feature = "diagnostics")]
         let before = private_bytes();
-        let list = self.make_list();
+        let list = self.make_list(kind);
         LISTS[0].fetch_add(1, Ordering::Relaxed);
         // (May shrink while a list is made, on another thread's account:
         // added as it is, the sum is what counts.)
@@ -3934,18 +4136,18 @@ impl Host {
         }
     }
 
-    fn make_list(&self) -> windows::core::Result<HostList> {
+    fn make_list(&self, kind: u8) -> windows::core::Result<HostList> {
+        let made = if kind == 2 {
+            D3D12_COMMAND_LIST_TYPE_COMPUTE
+        } else {
+            D3D12_COMMAND_LIST_TYPE_DIRECT
+        };
+        let kind = if kind == 2 { 2 } else { 0 };
         // SAFETY: plain object creation.
         unsafe {
-            let allocator: ID3D12CommandAllocator = self
-                .device
-                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
-            let list: ID3D12GraphicsCommandList = self.device.CreateCommandList(
-                0,
-                D3D12_COMMAND_LIST_TYPE_DIRECT,
-                &allocator,
-                None,
-            )?;
+            let allocator: ID3D12CommandAllocator = self.device.CreateCommandAllocator(made)?;
+            let list: ID3D12GraphicsCommandList =
+                self.device.CreateCommandList(0, made, &allocator, None)?;
             #[cfg(feature = "diagnostics")]
             self.tile(&list);
             #[cfg(feature = "diagnostics")]
@@ -3990,6 +4192,9 @@ impl Host {
                 batch_args: Mutex::default(),
                 coming: Mutex::default(),
                 arena_uses: Default::default(),
+                ran: std::sync::atomic::AtomicU8::new(RAN_AT_START),
+                title_kind: std::sync::atomic::AtomicU8::new(0),
+                made_as: kind,
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
                 title_calls: std::sync::atomic::AtomicU64::new(0),
                 indirect_run: Mutex::default(),
@@ -4617,10 +4822,12 @@ impl Host {
             let ordered = cuts.windows(2).all(|w| w[0] < w[1])
                 && cuts.first().is_some_and(|&c| c > 0)
                 && cuts.last().is_some_and(|&c| c < lists.len());
-            let joints = (one_execute() && ordered)
+            let kinds = compute_before_cuts(runs, parts);
+            let joints = (one_execute() && ordered && kinds.len() == cuts.len())
                 .then(|| {
-                    cuts.iter()
-                        .map(|_| joint(self, &mut pooled).map(Some))
+                    kinds
+                        .iter()
+                        .map(|&compute| joint(self, &mut pooled, compute).map(Some))
                         .collect::<Option<Vec<_>>>()
                 })
                 .flatten();
@@ -5109,6 +5316,7 @@ impl HostList {
     /// for).
     pub(crate) fn reset(&self) {
         self.arena_uses.store(false, Ordering::Release);
+        self.ran.store(RAN_AT_START, Ordering::Relaxed);
         // What a list that was not closed still holds back goes with it.
         self.list.forget();
         *self.indirect_run() = None;
@@ -5160,7 +5368,12 @@ impl HostList {
             }
         }
         let mut allocator = self.allocator.lock().unwrap_or_else(|e| e.into_inner());
-        let fresh = allocator_refresh(&mut allocator, &ALLOCATOR_TRIMS[0]);
+        let made = if self.made_as == 2 {
+            D3D12_COMMAND_LIST_TYPE_COMPUTE
+        } else {
+            D3D12_COMMAND_LIST_TYPE_DIRECT
+        };
+        let fresh = allocator_refresh_of(&mut allocator, &ALLOCATOR_TRIMS[0], made);
         // SAFETY: the list is not executing.
         let reset = unsafe {
             (if fresh { Ok(()) } else { allocator.0.Reset() })
@@ -6043,34 +6256,7 @@ impl HostList {
         let mut deferred = self.deferred();
         if !deferred.budget_zeroed {
             deferred.budget_zeroed = true;
-            let at = *data;
-            // SAFETY: the list's own mapped words, written before it runs.
-            // The words after the budget hold what the clamp noted about the
-            // list's last run (mesh dispatches: the largest group count
-            // asked for, the groups asked in all; the records refused, the
-            // largest cost; mesh records with y or z at 0, dispatch records
-            // of no group; with the card's copy, as the list's end copied
-            // them here): taken, then zeroed.
-            let notes = Box::new(move || unsafe {
-                let words = at as *mut u32;
-                let (largest, all) = (words.add(1).read_volatile(), words.add(2).read_volatile());
-                MESH_GROUPS[0].fetch_max(u64::from(largest), Ordering::Relaxed);
-                MESH_GROUPS[1].fetch_add(u64::from(all), Ordering::Relaxed);
-                let (refused, biggest) =
-                    (words.add(3).read_volatile(), words.add(4).read_volatile());
-                BUDGET_NOTES[0].fetch_add(u64::from(refused), Ordering::Relaxed);
-                BUDGET_NOTES[1].fetch_max(u64::from(biggest), Ordering::Relaxed);
-                for (k, note) in CLAMP_NOTES.iter().enumerate() {
-                    note.fetch_add(
-                        u64::from(words.add(5 + k).read_volatile()),
-                        Ordering::Relaxed,
-                    );
-                }
-                for k in 0..7 {
-                    words.add(k).write_volatile(0);
-                }
-            });
-            deferred.copies.push(Step::Host(notes, (0, 0)));
+            deferred.copies.push(Step::Host(take_notes(*data), (0, 0)));
             drop(deferred);
             if let Some(card) = card
                 && !crate::indirect::renew_budget(self, card, buffer)
@@ -6080,6 +6266,46 @@ impl HostList {
         }
         // SAFETY: a live buffer.
         Some(unsafe { card.unwrap_or(buffer).GetGPUVirtualAddress() })
+    }
+
+    /// As [`HostList::budget`], for a clamp pass of one group (`scan`):
+    /// at the list's first clamp the pass renews the budget itself
+    /// ([`crate::indirect::renew_in_pass`]), and the second address is
+    /// where it puts the notes. Else the budget, renewed as before.
+    pub(crate) fn budget_for_pass(&self, scan: bool) -> Option<(u64, Option<u64>)> {
+        let in_pass = scan
+            && crate::indirect::renew_in_pass()
+            && crate::indirect::renews()
+            && !self.deferred().budget_zeroed;
+        if !in_pass {
+            return self.budget().map(|b| (b, None));
+        }
+        let (buffer, data) = self
+            .budget
+            .get_or_init(|| {
+                let (b, d) = host()?.shared_buffer(256)?;
+                Some((b, d as usize))
+            })
+            .as_ref()?;
+        let Some(card) = self
+            .card_budget
+            .get_or_init(|| self.make_card_budget())
+            .as_ref()
+        else {
+            return self.budget().map(|b| (b, None));
+        };
+        let mut deferred = self.deferred();
+        deferred.budget_zeroed = true;
+        deferred.copies.push(Step::Host(take_notes(*data), (0, 0)));
+        drop(deferred);
+        crate::indirect::RENEWALS[1].fetch_add(1, Ordering::Relaxed);
+        // SAFETY: live buffers.
+        unsafe {
+            Some((
+                card.GetGPUVirtualAddress(),
+                Some(buffer.GetGPUVirtualAddress()),
+            ))
+        }
     }
 
     /// The budget's words in the card's own memory ([`card_budget`]), if

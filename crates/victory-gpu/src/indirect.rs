@@ -698,6 +698,20 @@ pub(crate) fn renews() -> bool {
     renew().is_some()
 }
 
+/// Whether a list's first clamp pass of one group renews the budget itself,
+/// in place of the renewal pass and its wait ([`renew_budget`]): on unless
+/// `VICTORY_RENEW_IN_PASS=0`. The renewal was a dispatch of one thread and a
+/// wait for compute at the first clamp of every list.
+pub(crate) fn renew_in_pass() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RENEW_IN_PASS").is_none_or(|v| v != "0"))
+}
+
+/// Since the last frame line: budgets renewed by a pass of their own, by
+/// the list's first clamp pass.
+pub(crate) static RENEWALS: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 pub(crate) fn renew_budget(list: &HostList, card: &ID3D12Resource, notes: &ID3D12Resource) -> bool {
     let (Some(c), Some(precise)) = (renew(), list.list.precise()) else {
         return false;
@@ -711,6 +725,7 @@ pub(crate) fn renew_budget(list: &HostList, card: &ID3D12Resource, notes: &ID3D1
         l.Dispatch(1, 1, 1);
         crate::waits::record(precise, &crate::waits::after(crate::waits::COMPUTE));
     }
+    RENEWALS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     true
 }
 
@@ -764,7 +779,7 @@ pub(crate) fn open_batch(
 ) -> Option<(batch::Table, ID3D12Resource)> {
     let (c, shape) = BATCH_CLAMP.as_ref()?;
     let shape = *shape;
-    let budget = list.budget()?;
+    let (budget, renew) = list.budget_for_pass(shape.scan)?;
     let (upload, offset, at) = list.scratch_at(batch::table_bytes(shape.jobs))?;
     let jobs = unsafe { upload.GetGPUVirtualAddress() } + offset;
     let signature = (!shape.scan)
@@ -805,6 +820,7 @@ pub(crate) fn open_batch(
         &sources[..shape.sources],
         jobs,
         signature.as_ref().map(|s| (s, &upload, offset)),
+        renew,
     );
     // SAFETY: the list's own upload memory of that many bytes, 256-byte
     // aligned, until it is reset.

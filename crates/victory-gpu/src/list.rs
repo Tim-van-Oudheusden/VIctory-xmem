@@ -272,20 +272,26 @@ pub(crate) fn idle_pool() -> (u64, u64) {
 
 /// A host list open for recording: one that has run, as a title's list is
 /// after its reset, or a new one.
+/// For a title list of `kind`: of the D3D12 type the host sends it with
+/// ([`crate::host::made_for`]), told what it records for.
 #[cfg(windows)]
-fn fresh_list() -> Option<crate::host::HostList> {
+fn fresh_list(kind: u32) -> Option<crate::host::HostList> {
+    let made = crate::host::made_for(kind);
     let idle = {
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        let taken = idle.0.pop();
+        let at = idle.0.iter().rposition(|Idle(l, _, _)| l.made_as() == made);
+        let taken = at.map(|at| idle.0.remove(at));
         if let Some(Idle(_, bytes, _)) = &taken {
             idle.1 -= bytes;
         }
         taken
     };
-    match idle {
+    let list = match idle {
         Some(Idle(list, _, _)) => Some(list),
-        None => crate::host::host().and_then(|h| h.new_list().ok()),
-    }
+        None => crate::host::host().and_then(|h| h.new_list_of(made).ok()),
+    }?;
+    list.for_title(kind);
+    Some(list)
 }
 
 #[cfg(windows)]
@@ -295,7 +301,7 @@ fn detach_host(list: &mut List) -> Option<crate::host::HostList> {
     {
         return Some(recorded);
     }
-    let empty = fresh_list()?;
+    let empty = fresh_list(list.kind)?;
     empty.close();
     if list.borrow_recording {
         Some(empty)
@@ -389,7 +395,7 @@ fn cut(this: This, wait: ValueWait) {
         list.gate.push(wait);
         return;
     }
-    let Some(fresh) = fresh_list() else {
+    let Some(fresh) = fresh_list(list.kind) else {
         // shortcut: without a new host list the wait stands before the part
         // it was recorded in.
         static ONCE: std::sync::Once = std::sync::Once::new();
@@ -666,8 +672,11 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
         #[cfg(windows)]
         host: crate::host::host()
             .filter(|_| !thin)
-            .and_then(|h| match h.new_list() {
-                Ok(list) => Some(list),
+            .and_then(|h| match h.new_list_of(crate::host::made_for(kind)) {
+                Ok(list) => {
+                    list.for_title(kind);
+                    Some(list)
+                }
                 Err(e) => {
                     tracing::warn!(error = %e, "no host command list");
                     None
@@ -746,8 +755,23 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
         list.earlier.clear();
         list.gate.clear();
+        // A list reused for another kind whose host list is of the wrong
+        // type for its queue gets another (`crate::host::made_for`).
+        let made = crate::host::made_for(list.kind);
+        if list.host.as_ref().is_some_and(|h| h.made_as() != made) {
+            list.host = if list.borrow_recording {
+                None
+            } else {
+                // Closed, as a submission leaves one (`detach_host`): the
+                // reset below opens it.
+                fresh_list(list.kind).inspect(|h| h.close())
+            };
+        }
+        if let Some(host) = list.host.as_ref() {
+            host.for_title(list.kind);
+        }
         if list.borrow_recording && list.host.is_none() {
-            list.host = fresh_list();
+            list.host = fresh_list(list.kind);
             if list.host.is_none() {
                 crate::host::fail(format_args!("no command list for the next recording"));
             }
@@ -2397,20 +2421,24 @@ pub(crate) fn groups_asked(this: This, count: u32, asked: crate::waits::Asked) {
                 asked.finals(),
             );
         }
-        if precise.is_some() && asked.stages() == 0 {
+        if precise.is_some() && asked.waits() == 0 {
             return;
         }
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
         match precise {
             Some(precise) => {
-                with_state(this, |_, state| {
-                    state.group_synced(asked.stages(), asked.finals())
+                with_state(this, |list, state| {
+                    state.group_synced(asked.stages(), asked.finals());
+                    list.waited(asked.waits());
                 });
-                unsafe { crate::waits::record(precise, &crate::waits::after(asked.stages())) };
+                unsafe { crate::waits::record(precise, &crate::waits::after(asked.waits())) };
             }
             None => {
-                with_state(this, |_, state| state.synced(crate::waits::SHADERS));
+                with_state(this, |list, state| {
+                    state.synced(crate::waits::SHADERS);
+                    list.waited(crate::waits::SHADERS);
+                });
                 let barrier =
                     unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
                 unsafe { list.list.barriers(&[barrier]) };

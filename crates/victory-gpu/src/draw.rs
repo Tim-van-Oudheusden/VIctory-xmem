@@ -431,6 +431,9 @@ pub(crate) struct State {
     host_pipeline: usize,
     /// Graphics, compute.
     host_roots: [usize; 2],
+    /// Root constants set on the list since its root signature of that kind
+    /// was set, by parameter: graphics, compute ([`skip_same_constants`]).
+    sent_constants: [Vec<(u32, Vec<u32>)>; 2],
     host_heaps: [usize; 2],
     /// The dynamic slots the list holds: title heap, first, count; given
     /// back when the list has run, is reset or released.
@@ -1938,6 +1941,7 @@ impl State {
                 }
             }
             self.host_roots[usize::from(compute)] = root;
+            self.sent_constants[usize::from(compute)].clear();
         }
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
@@ -2096,12 +2100,40 @@ impl State {
                     self.user.clear();
                     self.user.extend_from_slice(values);
                 }
-                // SAFETY: an open list; `values` covers the parameter.
-                unsafe {
-                    if compute {
-                        l.SetComputeRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
-                    } else {
-                        l.SetGraphicsRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
+                // The same values on the same root signature go to the list
+                // once: the driver writes every set to its push data.
+                let sent = &mut self.sent_constants[usize::from(compute)];
+                let same = skip_same_constants()
+                    && sent
+                        .iter()
+                        .any(|(at, was)| *at == param && was.as_slice() == &values[..]);
+                if same {
+                    CONSTANTS_SKIPPED.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    // SAFETY: an open list; `values` covers the parameter.
+                    unsafe {
+                        if compute {
+                            l.SetComputeRoot32BitConstants(
+                                param,
+                                dwords,
+                                values.as_ptr().cast(),
+                                0,
+                            );
+                        } else {
+                            l.SetGraphicsRoot32BitConstants(
+                                param,
+                                dwords,
+                                values.as_ptr().cast(),
+                                0,
+                            );
+                        }
+                    }
+                    match sent.iter_mut().find(|(at, _)| *at == param) {
+                        Some((_, was)) => {
+                            was.clear();
+                            was.extend_from_slice(values);
+                        }
+                        None => sent.push((param, values.to_vec())),
                     }
                 }
             }
@@ -4360,6 +4392,7 @@ impl State {
             );
         }
         self.buffers_written();
+        list.ran(crate::waits::COMPUTE);
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         self.after_dispatch(list, p);
     }
@@ -5392,6 +5425,17 @@ impl State {
     }
 }
 
+/// Whether root constants equal to those last set for the same parameter
+/// of the same root signature are not set again: on unless
+/// `VICTORY_SKIP_SAME_CONSTANTS=0`.
+fn skip_same_constants() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on_unless_zero("VICTORY_SKIP_SAME_CONSTANTS"))
+}
+
+/// Since the last frame line: sets of root constants left out as the same.
+pub(crate) static CONSTANTS_SKIPPED: AtomicU64 = AtomicU64::new(0);
+
 impl State {
     /// Shaders that can write buffers were recorded: arguments may be others
     /// from here on.
@@ -5405,6 +5449,7 @@ impl State {
     /// A draw with the pipeline `p` was recorded (as [`State::buffers_written`]
     /// if its shaders can store to buffers).
     fn drew(&mut self, list: &HostList, p: Option<&HostPipeline>) {
+        list.ran(crate::waits::DRAWS);
         #[cfg(feature = "diagnostics")]
         self.follow(list, false, "after");
         if p.is_none_or(|p| p.stages.iter().any(|stage| stage.translated().stores)) {
@@ -5892,6 +5937,7 @@ impl State {
         }
         if kind == DISPATCH {
             self.buffers_written();
+            list.ran(crate::waits::COMPUTE);
             #[cfg(feature = "diagnostics")]
             self.follow(list, true, "after");
             self.after_dispatch(list, p);

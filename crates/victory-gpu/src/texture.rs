@@ -331,28 +331,100 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         D3D12_RESOURCE_STATE_COPY_SOURCE,
         D3D12_RESOURCE_STATE_COPY_DEST,
     );
+    // With precise barriers the buffer between has no state: two barriers
+    // that name copies only order its writes and reads
+    // ([`alias_buffer_barriers`]). Else it rests in the common state
+    // between copies, and three transitions move it.
+    let precise = alias_buffer_barriers()
+        .then(|| list.list.precise())
+        .flatten();
     // SAFETY: an open list and live resources; the buffer is as big as
-    // the footprints and rests in the common state between copies.
+    // the footprints.
     unsafe {
-        list.list
-            .ResourceBarrier(&[crate::host::transition(buffer, common, written)]);
+        match precise {
+            Some(p) => copy_barrier(
+                p,
+                buffer,
+                D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                D3D12_BARRIER_ACCESS_COPY_DEST,
+            ),
+            None => list
+                .list
+                .ResourceBarrier(&[crate::host::transition(buffer, common, written)]),
+        }
         for (index, (of_written, _)) in through.parts.iter().enumerate() {
             list.list
                 .CopyTextureRegion(&rows(of_written), 0, 0, 0, &part(from, index), None);
         }
-        list.list
-            .ResourceBarrier(&[crate::host::transition(buffer, written, read)]);
+        match precise {
+            Some(p) => copy_barrier(
+                p,
+                buffer,
+                D3D12_BARRIER_ACCESS_COPY_DEST,
+                D3D12_BARRIER_ACCESS_COPY_SOURCE,
+            ),
+            None => list
+                .list
+                .ResourceBarrier(&[crate::host::transition(buffer, written, read)]),
+        }
         for (index, (_, of_read)) in through.parts.iter().enumerate() {
             list.list
                 .CopyTextureRegion(&part(to, index), 0, 0, 0, &rows(of_read), None);
         }
-        list.list
-            .ResourceBarrier(&[crate::host::transition(buffer, read, common)]);
+        if precise.is_none() {
+            list.list
+                .ResourceBarrier(&[crate::host::transition(buffer, read, common)]);
+        }
     }
     list.keep(buffer);
-    crate::host::HOST_BARRIERS[1].fetch_add(3, std::sync::atomic::Ordering::Relaxed);
+    list.ran(crate::waits::COPIES);
+    crate::host::HOST_BARRIERS[1].fetch_add(
+        if precise.is_some() { 2 } else { 3 },
+        std::sync::atomic::Ordering::Relaxed,
+    );
     restore(list, source, before);
     true
+}
+
+/// Whether the buffer an alias copy goes through is ordered by two buffer
+/// barriers that name copies only, in place of three legacy transitions
+/// through the common state: on unless `VICTORY_ALIAS_BARRIERS=0`. Only
+/// [`alias`] uses that buffer, so it never needs a legacy state.
+fn alias_buffer_barriers() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on_unless_zero("VICTORY_ALIAS_BARRIERS"))
+}
+
+/// A buffer barrier on all of `buffer` from one copy access to another.
+///
+/// # Safety
+/// An open list; a live buffer.
+unsafe fn copy_barrier(
+    list: &ID3D12GraphicsCommandList7,
+    buffer: &ID3D12Resource,
+    before: D3D12_BARRIER_ACCESS,
+    after: D3D12_BARRIER_ACCESS,
+) {
+    let barrier = D3D12_BUFFER_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC_COPY,
+        SyncAfter: D3D12_BARRIER_SYNC_COPY,
+        AccessBefore: before,
+        AccessAfter: after,
+        // SAFETY: a borrowed pointer the barrier never releases.
+        pResource: unsafe { std::mem::transmute_copy(buffer) },
+        Offset: 0,
+        Size: u64::MAX,
+    };
+    // SAFETY: the caller's; one barrier that lives through the call.
+    unsafe {
+        list.Barrier(&[D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_BUFFER,
+            NumBarriers: 1,
+            Anonymous: D3D12_BARRIER_GROUP_0 {
+                pBufferBarriers: &barrier,
+            },
+        }]);
+    }
 }
 
 /// A level and layer of a title texture the host copied into and the same

@@ -42,6 +42,9 @@ void main(uint3 id : SV_DispatchThreadID) {
 }
 "#;
 
+/// Since the last frame line: scatter dispatches recorded.
+pub(super) static SCATTERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 struct Pass {
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
@@ -286,6 +289,7 @@ impl Own {
                         let constants = [at as u32 + done * 8, n];
                         list.SetComputeRoot32BitConstants(0, 2, constants.as_ptr().cast(), 0);
                         list.Dispatch(n.div_ceil(64), 1, 1);
+                        SCATTERS.fetch_add(1, Ordering::Relaxed);
                         done += n;
                     }
                 }

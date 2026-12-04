@@ -2712,6 +2712,7 @@ fn floor_clamp() {
                                 &vec![records_gpu; s.sources],
                                 tables_gpu + table,
                                 (!s.scan).then_some((&card.dispatch_sig, &tables, table)),
+                                None,
                             );
                             l.SetComputeRootSignature(&v0.root);
                             l.SetPipelineState(&v0.pso);

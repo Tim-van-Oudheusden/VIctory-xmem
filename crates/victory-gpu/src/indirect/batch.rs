@@ -120,8 +120,10 @@ impl std::fmt::Display for Shape {
 }
 
 /// Whether a title barrier group ends the open batch only when it names
-/// indirect arguments final (`VICTORY_BATCH_FINAL=1`, off by default), not
-/// at every group that waits for a stage a storing shader ran in. The
+/// indirect arguments final (on unless `VICTORY_BATCH_FINAL=0`), not at
+/// every group that waits for a stage a storing shader ran in. Each batch
+/// is a pass of its own, a dispatch and a wait between the title's barrier
+/// and its draws (169 a frame in the record's run of 2026-12-02). The
 /// title names, per buffer, the moment its records become final (a barrier
 /// to the indirect-argument access); a batch opened after the last such
 /// moment clamps records that do not change before their executions, if
@@ -131,7 +133,7 @@ impl std::fmt::Display for Shape {
 /// execution read a stale record. It is still a clamped one.
 pub(crate) fn final_only() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_BATCH_FINAL").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BATCH_FINAL").is_none_or(|v| v != "0"))
 }
 
 /// Since the last frame line, by the places of [`BATCHES`] named below:
@@ -171,7 +173,7 @@ pub(crate) fn kept_line(frames: f64) {
             "clamp batches per frame: {opened:.0} opened (a pass each); ended by a barrier group of the title \
              {group:.1}, a new list {list:.1}, a full table {full:.1}, a source not in the table {source:.1}, \
              a copy {copy:.1}, a sync {sync:.1}; {kept:.0} kept across a group that named no arguments final \
-             (VICTORY_BATCH_FINAL=1: now {}); the pass: {}",
+             (VICTORY_BATCH_FINAL: now {}); the pass: {}",
             if final_only() { "on" } else { "off" },
             super::batch_shape()
         );
@@ -396,6 +398,11 @@ const OLD_BOTTOM: &str = r#"
 /// first is asked for at once: the table's count and each thread's job
 /// (inside the table whatever the count).
 const SCAN_TOP: &str = r#"
+// Where the list's notes go, and whether this pass renews the budget first
+// (the list's first pass, `super::renew_in_pass`): the notes of the list's
+// last run are taken and the words zeroed, as the renewal pass did.
+RWByteAddressBuffer notes : register(u2);
+cbuffer Renew : register(b0) { uint renew; };
 groupshared uint sums[JOBS];
 groupshared uint start;
 groupshared uint biggest;
@@ -468,6 +475,12 @@ const SCAN_BOTTOM: &str = r#"
     uint total = sums[max(n, 1u) - 1];
     if (gi == 0) {
         uint before = 0;
+        if (renew != 0) {
+            notes.Store4(4, budget.Load4(4));
+            notes.Store2(20, budget.Load2(20));
+            budget.Store4(0, uint4(0, 0, 0, 0));
+            budget.Store3(16, uint3(0, 0, 0));
+        }
         if (total > 0) {
             budget.InterlockedOr(0, 0, before);
             [allow_uav_condition]
@@ -530,13 +543,17 @@ pub(crate) fn source(shape: Shape) -> String {
     let loads: String = (0..n - 1)
         .map(|i| format!("    if (source == {i}) return src{i}.Load(at);\n"))
         .collect();
-    let (top, bottom) = if shape.scan {
-        (SCAN_TOP, SCAN_BOTTOM)
+    let (top, bottom, renew) = if shape.scan {
+        (
+            SCAN_TOP,
+            SCAN_BOTTOM,
+            ", UAV(u2), RootConstants(num32BitConstants=1, b0)",
+        )
     } else {
-        (OLD_TOP, OLD_BOTTOM)
+        (OLD_TOP, OLD_BOTTOM, "")
     };
     format!(
-        "#define RS \"{views}UAV(u0), UAV(u1)\"\n#define JOBS {}\n{buffers}ByteAddressBuffer jobs : register(t{n});\n\
+        "#define RS \"{views}UAV(u0), UAV(u1){renew}\"\n#define JOBS {}\n{buffers}ByteAddressBuffer jobs : register(t{n});\n\
          {COMMON}{loads}    return src{}.Load(at);\n}}\n{top}{RECORD}{bottom}",
         shape.jobs,
         n - 1
@@ -698,12 +715,16 @@ pub(super) fn record(
         sources,
         jobs,
         None,
+        None,
     )
 }
 
 /// As [`record`]: a pass of groups of 64 is sized by `dispatch` if there is
 /// one (the table's header), else it runs as many groups as its table has
-/// room for; a pass of one group is one direct dispatch.
+/// room for; a pass of one group is one direct dispatch. With `renew` (a
+/// pass of one group only: the address the notes go to) it renews the
+/// budget before it charges it, and the barrier after it orders later
+/// passes too ([`crate::waits::CLAMPED_RENEWED`]).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn record_sized(
     c: &Clamp,
@@ -715,7 +736,9 @@ pub(super) fn record_sized(
     sources: &[u64],
     jobs: u64,
     dispatch: Option<(&ID3D12CommandSignature, &ID3D12Resource, u64)>,
+    renew: Option<u64>,
 ) {
+    debug_assert!(renew.is_none() || shape.scan);
     debug_assert_eq!(sources.len(), shape.sources);
     let n = shape.sources as u32;
     // SAFETY: an open list; our root signature and pipeline; live buffers:
@@ -740,6 +763,12 @@ pub(super) fn record_sized(
         l.SetComputeRootShaderResourceView(n, jobs);
         l.SetComputeRootUnorderedAccessView(n + 1, dst.GetGPUVirtualAddress());
         l.SetComputeRootUnorderedAccessView(n + 2, budget);
+        if shape.scan {
+            // (Without a renewal the notes view is the budget, never written.)
+            l.SetComputeRootUnorderedAccessView(n + 3, renew.unwrap_or(budget));
+            let flag = u32::from(renew.is_some());
+            l.SetComputeRoot32BitConstants(n + 4, 1, (&raw const flag).cast(), 0);
+        }
         match dispatch {
             _ if shape.scan => l.Dispatch(1, 1, 1),
             Some((signature, table, offset)) => {
@@ -753,7 +782,14 @@ pub(super) fn record_sized(
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
             )]),
-            Around::Named(precise, _) => crate::waits::record(precise, &crate::waits::CLAMPED),
+            Around::Named(precise, _) => crate::waits::record(
+                precise,
+                if renew.is_some() {
+                    &crate::waits::CLAMPED_RENEWED
+                } else {
+                    &crate::waits::CLAMPED
+                },
+            ),
         }
     }
     #[cfg(feature = "diagnostics")]
@@ -881,6 +917,7 @@ pub(super) fn checked_as(device: &ID3D12Device, shape: Shape, new: &str) -> Resu
                 shape,
                 &sources,
                 read_gpu + at,
+                None,
                 None,
             );
             state = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;

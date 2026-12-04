@@ -503,11 +503,23 @@ void keep(uint3 at : SV_DispatchThreadID) {
     }
     cells[at.y * CX + at.x] = float4(sum / 25.0, 1.0);
 }
+// One group sums the cells (it was one thread, 2,304 loads in a row with
+// the card held at the barrier behind it): each thread a stride of them,
+// then a tree in group memory.
+groupshared float3 part[256];
 [RootSignature(RS)]
-[numthreads(1, 1, 1)]
-void mean() {
+[numthreads(256, 1, 1)]
+void mean(uint gi : SV_GroupIndex) {
     float3 sum = 0;
-    for (uint i = 0; i < CELLS; i++) sum += cells[i].rgb;
+    for (uint i = gi; i < CELLS; i += 256) sum += cells[i].rgb;
+    part[gi] = sum;
+    GroupMemoryBarrierWithGroupSync();
+    for (uint d = 128; d > 0; d >>= 1) {
+        if (gi < d) part[gi] += part[gi + d];
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (gi != 0) return;
+    sum = part[0];
     float4 was = cells[CELLS];
     float3 now = sum / CELLS;
     // (`jump` > 0: a change of more than that factor either way is
@@ -902,13 +914,33 @@ pub(crate) fn probe_buffers() -> Option<(ID3D12Resource, ID3D12Resource)> {
     pass().map(|p| (p.stats.clone(), p.cells.clone()))
 }
 
-fn uav_barrier(list: &ID3D12GraphicsCommandList) {
-    let barrier = D3D12_RESOURCE_BARRIER {
-        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-        ..Default::default()
-    };
-    // SAFETY: an open list; the barrier names no resource.
-    unsafe { list.ResourceBarrier(&[barrier]) };
+/// Between the stand-in's passes and the title's programs around them: a
+/// precise barrier for compute work when the list has them (on unless
+/// `VICTORY_AMBIENT_PRECISE=0`), else a legacy UAV barrier, which the
+/// floor timed at 0.75 microseconds against 0.44.
+/// Before the first pass it waits for every shader stage that ran in the
+/// list since its last wait, after it for compute.
+fn uav_barrier(list: &HostList) {
+    let precise = crate::switch::on_unless_zero("VICTORY_AMBIENT_PRECISE")
+        .then(|| list.list.precise())
+        .flatten();
+    match precise {
+        // SAFETY: an open list.
+        Some(p) => unsafe {
+            let stages = list.since_wait() & crate::waits::SHADERS | crate::waits::COMPUTE;
+            crate::waits::record(p, &crate::waits::after(stages));
+            list.waited(stages);
+        },
+        None => {
+            let barrier = D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                ..Default::default()
+            };
+            // SAFETY: an open list; the barrier names no resource.
+            unsafe { list.list.ResourceBarrier(&[barrier]) };
+            list.waited(crate::waits::SHADERS);
+        }
+    }
 }
 
 /// Whether the light of a frame has been kept: the estimate has something
@@ -1016,7 +1048,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     // program has just used both views, so their textures are in the states
     // these views need; buffers the list keeps.
     unsafe {
-        uav_barrier(l);
+        uav_barrier(list);
         l.SetComputeRootSignature(&pass.root);
         l.SetComputeRoot32BitConstants(0, 17, words.as_ptr().cast(), 0);
         l.SetComputeRootDescriptorTable(1, views.depth);
@@ -1027,7 +1059,8 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         let run = |pso: &ID3D12PipelineState, x, y, z| {
             l.SetPipelineState(pso);
             l.Dispatch(x, y, z);
-            uav_barrier(l);
+            list.ran(crate::waits::COMPUTE);
+            uav_barrier(list);
         };
         match role {
             Role::Radiance => {

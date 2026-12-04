@@ -57,6 +57,13 @@ pub(super) fn page() -> Option<ID3D12Resource> {
     crate::host::host()?.uav_buffer((PAGE * 2) as u64)
 }
 
+/// Since the last frame line: arena jobs recorded, and the barriers
+/// recorded with them.
+pub(crate) static JOBS_RECORDED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+pub(crate) static BARRIERS_RECORDED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 pub(crate) struct Job {
     dst: ID3D12Resource,
     src: ID3D12Resource,
@@ -109,11 +116,24 @@ pub(crate) fn record(host: &crate::host::HostList, list: &ID3D12GraphicsCommandL
     let Some(k) = (!jobs.is_empty()).then(kernel).flatten() else {
         return;
     };
+    // A barrier before the run of jobs and after it; between two jobs only
+    // where the second writes a page an earlier one since the last barrier
+    // wrote (`VICTORY_ARENA_BARRIERS=0`: one before every job, as before).
+    let every = !crate::switch::on_unless_zero("VICTORY_ARENA_BARRIERS");
+    let mut written: Vec<usize> = Vec::new();
     unsafe {
         list.SetComputeRootSignature(&k.0);
         list.SetPipelineState(&k.1);
         for j in jobs {
-            list.ResourceBarrier(&[crate::indirect::uav_barrier()]);
+            use windows::core::Interface;
+            let page = j.dst.as_raw() as usize;
+            if every || written.is_empty() || written.contains(&page) {
+                list.ResourceBarrier(&[crate::indirect::uav_barrier()]);
+                BARRIERS_RECORDED.fetch_add(1, Ordering::Relaxed);
+                written.clear();
+            }
+            written.push(page);
+            JOBS_RECORDED.fetch_add(1, Ordering::Relaxed);
             list.SetComputeRootShaderResourceView(0, j.src.GetGPUVirtualAddress() + j.offset);
             list.SetComputeRootUnorderedAccessView(1, j.dst.GetGPUVirtualAddress());
             list.SetComputeRoot32BitConstants(2, 3, j.args.as_ptr().cast(), 0);
@@ -122,5 +142,6 @@ pub(crate) fn record(host: &crate::host::HostList, list: &ID3D12GraphicsCommandL
             host.keep(&j.dst);
         }
         list.ResourceBarrier(&[crate::indirect::uav_barrier()]);
+        BARRIERS_RECORDED.fetch_add(1, Ordering::Relaxed);
     }
 }
