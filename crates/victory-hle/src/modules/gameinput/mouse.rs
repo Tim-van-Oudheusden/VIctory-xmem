@@ -38,6 +38,12 @@ use super::{
 /// wheel feed RAGE's native keyboard action bindings (`keyboard_events.rs`),
 /// while raw mouse motion drives frame-locked camera / map / menu / wheel.
 pub(super) fn native_input() -> bool {
+    // The tests feed a fake host's keys and mouse and expect the stand-in
+    // pad made of them; in native mode `State::poll` reads neither, and the
+    // mode is on unless the environment says 0.
+    if cfg!(test) {
+        return false;
+    }
     static NATIVE: OnceLock<bool> = OnceLock::new();
     *NATIVE.get_or_init(|| std::env::var_os("VICTORY_NATIVE_INPUT").is_none_or(|s| s != "0"))
 }

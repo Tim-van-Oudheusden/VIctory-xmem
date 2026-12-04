@@ -80,6 +80,18 @@ fn wsa_error(code: i32) {
     host!("ws2_32.dll", "WSASetLastError": extern "system" fn(i32))(code);
 }
 
+/// As `host!`, for a function a host may lack: `None` there, where `host!`
+/// would end the game at the title's call. Wine's ws2_32.dll has neither
+/// WSAConnectByList nor GetAddrInfoExA (GE-Proton11-16, its export table).
+macro_rules! host_if_any {
+    ($dll:literal, $name:literal: $ty:ty) => {{
+        static ADDRESS: std::sync::LazyLock<Option<usize>> =
+            std::sync::LazyLock::new(|| crate::host::function($dll, $name));
+        // SAFETY: the host exports this function with this signature.
+        (*ADDRESS).map(|address| unsafe { std::mem::transmute::<usize, $ty>(address) })
+    }};
+}
+
 fn narrow(text: *const c_char) -> Option<String> {
     (!text.is_null()).then(|| {
         // SAFETY: the title passes a NUL-terminated string.
@@ -320,7 +332,13 @@ pub(crate) extern "system" fn WSAConnectByList(
             return 0;
         }
     }
-    host!("ws2_32.dll", "WSAConnectByList": extern "system" fn(Socket, *const u8, *mut u32, *mut c_void, *mut u32, *mut c_void, *const c_void, *mut c_void) -> i32)(
+    // Without the host's function the call fails as one that reached nothing.
+    let Some(host_connect) = host_if_any!("ws2_32.dll", "WSAConnectByList": extern "system" fn(Socket, *const u8, *mut u32, *mut c_void, *mut u32, *mut c_void, *const c_void, *mut c_void) -> i32)
+    else {
+        wsa_error(WSAENETUNREACH);
+        return 0;
+    };
+    host_connect(
         s, list, local_len, local, remote_len, remote, timeout, reserved,
     )
 }
@@ -588,7 +606,13 @@ pub(crate) extern "system" fn GetAddrInfoExA(
     if !resolvable(narrow(name)) {
         return blocked_lookup(result);
     }
-    host!("ws2_32.dll", "GetAddrInfoExA": extern "system" fn(*const c_char, *const c_char, u32, *const c_void, *const c_void, *mut *mut c_void, *const c_void, *mut c_void, *const c_void, *mut Handle) -> i32)(
+    // Without the host's function the lookup fails as one of a name unknown.
+    let Some(host_lookup) = host_if_any!("ws2_32.dll", "GetAddrInfoExA": extern "system" fn(*const c_char, *const c_char, u32, *const c_void, *const c_void, *mut *mut c_void, *const c_void, *mut c_void, *const c_void, *mut Handle) -> i32)
+    else {
+        wsa_error(WSAHOST_NOT_FOUND);
+        return blocked_lookup(result);
+    };
+    host_lookup(
         name, service, namespace, provider, hints, result, timeout, overlapped, completion, handle,
     )
 }
@@ -1111,8 +1135,11 @@ mod tests {
         // Every override names a real export of its DLL. Some exports only
         // exist on newer Windows (WinHttpGetProxySettingsEx is absent from
         // Windows 10's winhttp.dll); the HLE supplies those itself, so skip
-        // them only when the host really lacks them.
+        // them only when the host really lacks them. Wine's ws2_32.dll has
+        // neither of two more (GE-Proton11-16, its export table); ours fail
+        // the call there (`host_if_any!`).
         const NEWER_WINDOWS_ONLY: &[&str] = &["WinHttpGetProxySettingsEx"];
+        const ABSENT_IN_WINE: &[&str] = &["WSAConnectByList", "GetAddrInfoExA"];
         for e in m.exports.iter().filter(|e| !e.name.starts_with('#')) {
             let dll = if e.name.starts_with("WinHttp") {
                 "winhttp.dll"
@@ -1121,6 +1148,10 @@ mod tests {
             };
             let present = crate::host::function(dll, e.name).is_some();
             if !present && NEWER_WINDOWS_ONLY.contains(&e.name) {
+                continue;
+            }
+            if !present && ABSENT_IN_WINE.contains(&e.name) {
+                eprintln!("{dll} lacks {}: a call of ours fails there", e.name);
                 continue;
             }
             assert!(present, "{dll} lacks {}", e.name);
