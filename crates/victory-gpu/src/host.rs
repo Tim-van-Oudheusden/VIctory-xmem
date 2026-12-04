@@ -1790,9 +1790,10 @@ pub(crate) struct HostList {
 }
 
 /// Whether the title's compute lists run on a host compute queue of their
-/// own ([`Host::compute`]), beside the direct queue: on unless
-/// `VICTORY_COMPUTE_QUEUE=0`. `VICTORY_COMPUTE_QUEUE=verify` makes them as
-/// for that queue and sends them to the direct queue, in line, as before.
+/// own ([`Host::compute`]), beside the direct queue: only with
+/// `VICTORY_COMPUTE_QUEUE=1` (the queues' hand-overs cost the card more than
+/// the overlap gives, `play-20261204-142938`). `VICTORY_COMPUTE_QUEUE=verify`
+/// makes them as for that queue and sends them to the direct queue, in line.
 pub(crate) fn compute_queue_on() -> bool {
     !matches!(compute_queue_mode(), ComputeQueue::Off)
 }
@@ -1812,9 +1813,9 @@ pub(crate) enum ComputeQueue {
 pub(crate) fn compute_queue_mode() -> ComputeQueue {
     static MODE: OnceLock<ComputeQueue> = OnceLock::new();
     *MODE.get_or_init(|| match std::env::var("VICTORY_COMPUTE_QUEUE").as_deref() {
-        Ok("0") => ComputeQueue::Off,
+        Ok("1") => ComputeQueue::On,
         Ok("verify") => ComputeQueue::Verify,
-        _ => ComputeQueue::On,
+        _ => ComputeQueue::Off,
     })
 }
 
