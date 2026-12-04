@@ -414,6 +414,25 @@ pub(crate) fn expected(view: &View) -> Option<(u64, u64, u32, bool, bool)> {
     ))
 }
 
+/// The range a program reading `view` as raw bytes finds for its record in
+/// the table ([`row`]: the first byte's title address and the length), for
+/// the record to carry it (`victory_shader::emit::records_carry_ranges`).
+/// None for a constant buffer view, whose record names it whole, and for a
+/// view of no buffer (no bytes there either).
+pub(crate) fn carried_range(view: &View) -> Option<(u64, u32)> {
+    match kind(view) {
+        _ if matches!(view, View::Constant(..)) => None,
+        Kind::Buffer => {
+            range(view).map(|(start, len)| (start, len.min(u64::from(u32::MAX)) as u32))
+        }
+        Kind::Structure => Some((
+            crate::descriptor::host::view_address(view).unwrap_or(0),
+            u32::MAX,
+        )),
+        Kind::Texture | Kind::Other => None,
+    }
+}
+
 pub(crate) fn entry_made(i: u32, view: Option<&View>) {
     if i < victory_shader::emit::RECORDS_ENTRIES - 1 {
         row(i as usize, view);
@@ -823,30 +842,48 @@ fn told_at(c: &Canon, cell: &AtomicU32, handle: u64) -> ([u32; 4], u32) {
     (words, slot)
 }
 
-/// Writes the slot hint of a record into the host's copy of its heap, at
-/// `to` (the record's bytes 16 to 31 there): the slot `told_at` left in the
+/// The slot hint of a record, for the host's copy of its heap (the record's
+/// bytes 16 to 31 there, [`put_slot`]): the slot `told_at` left in the
 /// record's cell, which holds it, and the record's key words, which a shader
 /// checks against the record's first half before it takes the slot
 /// (`record_slot` in `victory_shader::emit::lower`, `VICTORY_SLOT_HINT`).
 /// The slot stays the key's while the cell holds it, and a slot let go is
 /// given to another key only after `REST` rounds unnamed: longer than a list
-/// that read the copy before this round is in the air. A record the title
-/// wrote between the copy of its first half and this read has another key
-/// here, and the shader runs its probes.
-fn hint(to: usize, words: &[u32; 4], slot: u32) {
-    let hint = if slot != 0 && viewed(words) {
-        [
-            slot,
-            words[1],
-            words[2],
-            victory_shader::emit::RECORD_HINT_TAG,
-        ]
-    } else {
-        [0; 4]
-    };
-    // SAFETY: the second half of a record of our copy of the heap.
-    unsafe { (to as *mut [u32; 4]).write_volatile(hint) };
-    STATS[HINTED].fetch_add(u64::from(slot != 0), Relaxed);
+/// that read the copy before this round is in the air. The first half put
+/// beside it is the one `told_at` read, so the key the hint names is the key
+/// the slot was found for.
+fn hint(words: &[u32; 4], slot: u32) -> [u32; 4] {
+    if slot == 0 || !viewed(words) {
+        return [0; 4];
+    }
+    STATS[HINTED].fetch_add(1, Relaxed);
+    [
+        slot,
+        words[1],
+        words[2],
+        victory_shader::emit::RECORD_HINT_TAG,
+    ]
+}
+
+/// Whether the round writes slot hints into the copy of the heap: as the
+/// shaders read them ([`victory_shader::emit::slot_hint`]), once a run.
+static HINTS: LazyLock<bool> = LazyLock::new(victory_shader::emit::slot_hint);
+
+/// A slot of the copy of the heap, whole, in one 32-byte store: the
+/// record's first half as read and the hint in its second.
+///
+/// # Safety
+/// `to` is a 32-byte slot of the copy.
+unsafe fn put_slot(to: usize, head: &[u32; 4], tail: [u32; 4]) {
+    use std::arch::x86_64::{__m256i, _mm256_loadu_si256, _mm256_storeu_si256};
+    let words = [
+        head[0], head[1], head[2], head[3], tail[0], tail[1], tail[2], tail[3],
+    ];
+    // SAFETY: the caller's; AVX is part of the build's target.
+    unsafe {
+        let v = _mm256_loadu_si256(words.as_ptr().cast::<__m256i>());
+        _mm256_storeu_si256(to as *mut __m256i, v);
+    }
 }
 
 pub(crate) fn forgotten(i: u32, generation: u32) {
@@ -885,26 +922,30 @@ pub(crate) fn round(required: bool) {
         crate::jobs::each_view(true, runs.len().div_ceil(A_JOB), &|n| {
             for &(first, len) in runs.chunks(A_JOB).nth(n).unwrap_or_default() {
                 let end = (first + len).min(count);
+                // With the slot hints, each slot of the copy is written once,
+                // whole, from the record as it was read here and its hint: a
+                // 16-byte store of a hint into card memory beside the copy of
+                // the run was a scattered write over the bus for every record
+                // told, 30,000 hints and 206,000 records a frame, and the
+                // submitting thread waited 18.6 ms a frame for the round where
+                // it waited 1.2 (`play-20261204-132133`).
+                let hinting = copy.is_some() && *HINTS;
                 if let Some(at) = copy
                     && first < end
+                    && !hinting
                 {
                     let (from, bytes) = (u64::from(first) * 32, (end - first) as usize * 32);
                     // SAFETY: the title's heap and our copy of it, both as
                     // long as `count` records.
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(
-                            (start + from) as *const u8,
-                            (at + from as usize) as *mut u8,
-                            bytes,
-                        )
-                    };
+                    unsafe { copy_slots((start + from) as usize, at + from as usize, bytes) };
                 }
                 for index in first..end {
-                    if let Some(cell) = cells.get(index as usize) {
-                        let (words, slot) = told_at(c, cell, start + u64::from(index) * 32);
-                        if let Some(at) = copy {
-                            hint(at + index as usize * 32 + 16, &words, slot);
-                        }
+                    let title = start + u64::from(index) * 32;
+                    let told = cells.get(index as usize).map(|cell| told_at(c, cell, title));
+                    if let Some(at) = copy.filter(|_| hinting) {
+                        let (words, slot) = told.unwrap_or_else(|| (read(title), 0));
+                        // SAFETY: a slot of the title's heap and of our copy.
+                        unsafe { put_slot(at + index as usize * 32, &words, hint(&words, slot)) };
                     }
                 }
             }
@@ -916,6 +957,26 @@ pub(crate) fn round(required: bool) {
         REST.store(rest, Relaxed);
         STEP.fetch_add(1, Relaxed);
         c.reclaim(AUDIT, rest, c.long(rest));
+    }
+}
+
+/// Copies `bytes` of view records (32-byte slots) from `from` to `to`, a
+/// slot in one 32-byte load and one 32-byte store: a record the title or
+/// the host stores whole is never taken as the head of one record beside
+/// what another carried in words 4 to 7. As fast as one copy of the run
+/// (262,144 slots in 0.135 ms against 0.141, RAM to RAM, on the Ryzen 7
+/// 7800X3D; `docs/RESEARCH-SHADERS-RDNA2-RDNA3.md`, section 4).
+///
+/// # Safety
+/// Both ranges are `bytes` long, a multiple of 32, and do not overlap.
+unsafe fn copy_slots(from: usize, to: usize, bytes: usize) {
+    use std::arch::x86_64::{__m256i, _mm256_loadu_si256, _mm256_storeu_si256};
+    for at in (0..bytes).step_by(32) {
+        // SAFETY: the caller's; AVX is part of the build's target.
+        unsafe {
+            let slot = _mm256_loadu_si256((from + at) as *const __m256i);
+            _mm256_storeu_si256((to + at) as *mut __m256i, slot);
+        }
     }
 }
 
@@ -1008,7 +1069,7 @@ fn heap_copy(start: u64, count: u32) -> Option<usize> {
     let to = locator(at as u64)?;
     crate::um::mirror_at(at as u64, bytes as u64)?;
     // SAFETY: the title's heap of `count` records, and our copy as long.
-    unsafe { std::ptr::copy_nonoverlapping(start as *const u8, at as *mut u8, bytes) };
+    unsafe { copy_slots(start as usize, at, bytes) };
     let words = [from, size, to, 0];
     // SAFETY: the table's row past its entries and shapes.
     unsafe { ((row.data + ROWS * ROW) as *mut [u32; 4]).write_volatile(words) };

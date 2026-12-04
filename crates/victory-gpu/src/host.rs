@@ -693,9 +693,29 @@ fn card_clock_watch(clock: &'static CardClock) {
     }
 }
 
-/// For the frame-rate line: [`CARD_CLOCK_US`] per frame, `ms` being the
-/// frame's time.
-fn card_clock_line(frames: f64, ms: f64) {
+/// Frame lengths of a second for the frame-rate line: the longest (us) and
+/// how many took 45, 60, 80 and 100 ms and more. A second's mean hides them:
+/// a frame of 80 ms among thirty moves it by 1.5 ms.
+#[derive(Clone, Copy, Default)]
+struct FrameLengths {
+    longest_us: u64,
+    over: [u32; 4],
+}
+
+impl FrameLengths {
+    const OVER_MS: [u64; 4] = [45, 60, 80, 100];
+
+    fn count(&mut self, us: u64) {
+        self.longest_us = self.longest_us.max(us);
+        for (n, ms) in self.over.iter_mut().zip(Self::OVER_MS) {
+            *n += u32::from(us >= ms * 1000);
+        }
+    }
+}
+
+/// For the frame-rate line: the second's frames and their lengths, and
+/// [`CARD_CLOCK_US`] per frame, `ms` being the frame's time.
+fn card_clock_line(frames: f64, ms: f64, lengths: FrameLengths) {
     let [idle, behind, stood] =
         [0, 1, 2].map(|i| CARD_CLOCK_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
     tracing::info!(
@@ -708,6 +728,13 @@ fn card_clock_line(frames: f64, ms: f64) {
         }),
         idle_behind_us_ms = crate::two(behind),
         stood_ms = crate::two(stood),
+        frames,
+        frame_ms = crate::two(ms),
+        longest_ms = crate::two(lengths.longest_us as f64 / 1000.0),
+        over45 = lengths.over[0],
+        over60 = lengths.over[1],
+        over80 = lengths.over[2],
+        over100 = lengths.over[3],
         "clock"
     );
 }
@@ -1089,6 +1116,14 @@ impl Host {
                 air.flights.front().copied()
             };
             let Some((at, compute)) = first.filter(|f| f.0 <= n) else {
+                if self.compute.is_some() {
+                    // Every flight is noted before its number is known
+                    // ([`Host::flight_begins`]): one up to `n` that is not
+                    // is not on its way yet, and no fence says when it will
+                    // be. Asked again in a moment.
+                    std::thread::sleep(std::time::Duration::from_micros(200));
+                    continue;
+                }
                 // SAFETY: a plain wait on our own fence.
                 if unsafe { self.fence.SetEventOnCompletion(n, HANDLE::default()) }.is_err() {
                     return;
@@ -1263,7 +1298,6 @@ impl Host {
             }
             last = Some(*compute);
         }
-        SWITCHING_LAST.store(last == Some(true), Ordering::Relaxed);
         // SAFETY: our own queues and fences.
         unsafe {
             if last == Some(true) {
@@ -1274,13 +1308,16 @@ impl Host {
         }
     }
 
-    /// Whether the last [`Host::send_switching`] ended on the compute queue.
-    fn switching_ends_on_compute(&self) -> bool {
-        SWITCHING_LAST.load(Ordering::Relaxed)
-    }
-
-    /// Notes flight `n` sent, to the compute queue if `compute`.
-    fn flight_sent(&self, n: u64, compute: bool) {
+    /// Notes flight `n` as on its way, to the compute queue if `compute`:
+    /// before its number is made known to anyone who may wait for it
+    /// (`image_fence::sending`). A wait for `n` then waits on the fence of
+    /// the queue `n` goes to, which reaches `n` once the flight is sent.
+    /// Before, a flight was noted only after it was sent, and a list thread
+    /// that met its number between found no flight and waited for the
+    /// direct queue's fence to reach it: a flight sent to the compute queue
+    /// never brings it there, the next direct flight waited for that list
+    /// thread, and the game stood still (`play-20261204-131659`).
+    fn flight_begins(&self, n: u64, compute: bool) {
         if self.compute.is_none() {
             return;
         }
@@ -1294,11 +1331,32 @@ impl Host {
             COMPUTE_FLIGHTS[4].fetch_add(1, Ordering::Relaxed);
         }
         air.flights.push_back((n, compute));
+    }
+
+    /// Notes flight `n` sent: the newest of its queue
+    /// ([`Host::last_flights`], what a later flight of the other queue waits
+    /// for), and noted after [`Host::wait_for_compute`] so that a flight
+    /// never waits for itself.
+    fn flight_sent(&self, n: u64, compute: bool) {
+        if self.compute.is_none() {
+            return;
+        }
+        let mut air = self.in_air.lock().unwrap_or_else(|e| e.into_inner());
         if compute {
             air.last_compute = n;
         } else {
             air.last_direct = n;
         }
+    }
+
+    /// Whether lists sent in order (`send_switching`) end on the compute
+    /// queue: whether the last of them is a compute list.
+    fn ends_on_compute(lists: &[Option<ID3D12CommandList>]) -> bool {
+        lists.last().is_some_and(|l| {
+            // SAFETY: a plain query of a live list.
+            l.as_ref()
+                .is_some_and(|l| (unsafe { l.GetType() }) == D3D12_COMMAND_LIST_TYPE_COMPUTE)
+        })
     }
 
     /// The newest flights sent to the direct queue and to the compute queue.
@@ -2279,7 +2337,6 @@ pub(crate) static JOINTS_BY_KIND: std::sync::atomic::AtomicU64 =
 
 /// Whether the last flight [`Host::send_switching`] sent ended on the compute
 /// queue (behind the submission lock).
-static SWITCHING_LAST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The parts of a flight of `len` lists cut at `cuts` (places in the lists,
 /// ascending), each with whether a run of it stands behind waits for memory
@@ -3182,6 +3239,9 @@ struct Deferred {
         (usize, usize, usize),
         std::hash::BuildHasherDefault<AddressHash>,
     >,
+    /// The prefix of the append-only by-address copies already refreshed
+    /// with their directory since the last write to title memory.
+    address_copies: Option<usize>,
     /// Ranges declared written by shaders since the list last wrote title
     /// memory (host copy, address, bytes): declaring them again would
     /// change nothing.
@@ -3244,10 +3304,25 @@ impl Deferred {
             .or_insert(shadow);
     }
 
+    fn refresh(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
+        let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
+        if !self.refreshed.insert(key) {
+            return;
+        }
+        if shadow.in_place() {
+            crate::um::lazy::want(address, len, crate::um::lazy::Who::Buffer);
+            crate::um::heat_from(address, len, crate::um::Reader::Buffer);
+            self.hold_placed(shadow.clone());
+            return;
+        }
+        self.copies.push(Step::Refresh(shadow.clone(), address, len));
+    }
+
     /// The steps recorded last write title memory: what was brought up to
     /// date before them is not any more.
     fn title_written(&mut self) {
         self.refreshed.clear();
+        self.address_copies = None;
         self.gpu_written.clear();
         self.filled.clear();
     }
@@ -5392,6 +5467,8 @@ impl Host {
                             .collect::<Option<Vec<_>>>()
                     })
                     .flatten();
+            let ends_on_compute = on_compute || (mixed && Self::ends_on_compute(&lists));
+            self.flight_begins(*submitted, ends_on_compute);
             // SAFETY: closed lists; the fence is ours.
             let signalled = unsafe {
                 image_fence::sending(*submitted);
@@ -5422,10 +5499,7 @@ impl Host {
                     self.queue.Signal(&self.fence, *submitted)
                 }
             };
-            self.flight_sent(
-                *submitted,
-                on_compute || (mixed && self.switching_ends_on_compute()),
-            );
+            self.flight_sent(*submitted, ends_on_compute);
             #[cfg(feature = "diagnostics")]
             spans::sent();
             #[cfg(feature = "diagnostics")]
@@ -5461,7 +5535,7 @@ impl Host {
             crate::copystat::submission_ends(lock);
             let sent = Sent {
                 number: this_submission,
-                compute: on_compute || (mixed && self.switching_ends_on_compute()),
+                compute: ends_on_compute,
                 card,
                 texture_back_ranges,
                 writes,
@@ -5474,11 +5548,13 @@ impl Host {
         let sent_at = crate::clock::Instant::now();
         let on_compute =
             self.compute.is_some() && !runs.is_empty() && runs.iter().all(|r| r.made_as() == 2);
+        let mixed =
+            self.compute.is_some() && !on_compute && runs.iter().any(|r| r.made_as() == 2);
+        let ends_on_compute = on_compute || (mixed && Self::ends_on_compute(&lists));
+        self.flight_begins(*submitted, ends_on_compute);
         // SAFETY: closed lists; the fence and event are ours.
         unsafe {
             image_fence::sending(*submitted);
-            let mixed =
-                self.compute.is_some() && !on_compute && runs.iter().any(|r| r.made_as() == 2);
             let signalled = if on_compute {
                 let segments = segments_of(runs, &[], &[], lists.len());
                 self.send_compute(std::mem::take(&mut lists), &segments, *submitted)
@@ -5490,7 +5566,7 @@ impl Host {
                 self.queue.ExecuteCommandLists(&lists);
                 self.queue.Signal(&self.fence, *submitted)
             };
-            let on_compute = on_compute || (mixed && self.switching_ends_on_compute());
+            let on_compute = ends_on_compute;
             self.flight_sent(*submitted, on_compute);
             EXECUTES[0].fetch_add(1, Ordering::Relaxed);
             self.card_sent();
@@ -6705,20 +6781,28 @@ impl HostList {
         address: usize,
         len: usize,
     ) {
+        self.deferred().refresh(shadow, address, len);
+    }
+
+    /// Schedules the directory and any new by-address copies in the same
+    /// order as individual refreshes. The directory and existing entries
+    /// stay the same as the by-address table grows.
+    pub(crate) fn refresh_address_copies(
+        &self,
+        directory: &std::sync::Arc<crate::shadow::Shadow>,
+        copies: &[std::sync::Arc<crate::shadow::Shadow>],
+    ) {
         let mut deferred = self.deferred();
-        let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
-        if !deferred.refreshed.insert(key) {
-            return;
+        let first = deferred.address_copies.unwrap_or(0);
+        if deferred.address_copies.is_none() {
+            let (start, len) = directory.span();
+            deferred.refresh(directory, start as usize, len as usize);
         }
-        if shadow.in_place() {
-            crate::um::lazy::want(address, len, crate::um::lazy::Who::Buffer);
-            crate::um::heat_from(address, len, crate::um::Reader::Buffer);
-            deferred.hold_placed(shadow.clone());
-            return;
+        for shadow in &copies[first..] {
+            let (start, len) = shadow.span();
+            deferred.refresh(shadow, start as usize, len as usize);
         }
-        deferred
-            .copies
-            .push(Step::Refresh(shadow.clone(), address, len));
+        deferred.address_copies = Some(copies.len());
     }
 
     pub(crate) fn write_page_target(&self) -> u64 {
@@ -8571,6 +8655,10 @@ struct Meter {
     five_frames: u64,
     drawn: u64,
     logged: crate::clock::Instant,
+    /// When the frame before was counted, and the lengths of the frames
+    /// since the last frame-rate line.
+    last_frame: crate::clock::Instant,
+    lengths: FrameLengths,
     /// The caption the window had, once read.
     caption: Option<Vec<u16>>,
 }
@@ -8585,6 +8673,8 @@ impl Meter {
             five_frames: 0,
             drawn: crate::draw::drawn(),
             logged: now,
+            last_frame: now,
+            lengths: FrameLengths::default(),
             caption: None,
         }
     }
@@ -8617,6 +8707,10 @@ impl Meter {
         crate::copystat::presented();
         self.frames += 1;
         self.five_frames += 1;
+        let now = crate::clock::Instant::now();
+        self.lengths
+            .count(now.duration_since(self.last_frame).as_micros() as u64);
+        self.last_frame = now;
         let elapsed = self.since.elapsed();
         if elapsed < std::time::Duration::from_secs(1) {
             return;
@@ -8627,6 +8721,7 @@ impl Meter {
         let ms = elapsed.as_secs_f64() * 1000.0 / frames;
         let draws = (drawn - self.drawn) as f64 / frames;
         (self.since, self.frames, self.drawn) = (crate::clock::Instant::now(), 0, drawn);
+        let lengths = std::mem::take(&mut self.lengths);
         // The lines (every second, and more every 5 s: sorting, system
         // calls, some forty lines written) are made by a thread of ours
         // ([`meter_lines`]), not by the presenting thread, the lane: about
@@ -8671,7 +8766,7 @@ impl Meter {
             late_line(frames);
             command_memory_line();
             crate::queue::behind_line(frames);
-            card_clock_line(frames, ms);
+            card_clock_line(frames, ms, lengths);
             crate::framegen::direct_line(frames * ms / 1000.0);
             rec::line(frames);
             crate::indirect::merge::line(frames);

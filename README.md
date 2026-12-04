@@ -375,6 +375,7 @@ VICTORY_FRAME_INTERVAL_MS=10
 | `VICTORY_FRAME_INTERVAL_MS=33` | Frame pacing: `33` caps at about 30 fps for steadier frame times, `10` leaves the frame rate uncapped here |
 | `VICTORY_BVH_BUILDER=0` | No ray tracing |
 | `VICTORY_BVH_HARDWARE=0` | Ray tracing without the card's own node test |
+| `VICTORY_BVH_LOOKAHEAD=1` | Experimental, off by default. After serving shader faults, try to show up to four adjacent 4 MiB cells in existing in-place mirrors. Compare page faults, frame times and rendering against the same run with `0` |
 | `VICTORY_AMBIENT_ALPHA=1` | Dust and particles indoors: their light volume is held to this multiple of the light around, so the walls' sky light does not turn them into white specks and haze (0: the title's own) |
 | `VICTORY_PAGES=0` | Title memory stays where it starts, RAM or card |
 | `VICTORY_PAGES_SEEN=1` | Title memory the card was shown and the processor never touched moves to the card too. Off by default |
@@ -435,7 +436,8 @@ VICTORY_FRAME_INTERVAL_MS=10
 | `VICTORY_SKIP_SAME_CONSTANTS=0` | Root constants are set at every bind, as before. By default not when they equal those set for the parameter on the same root signature |
 | `VICTORY_CPU_CLAMP=0` | Every indirect record is clamped by a pass on the card, as before. By default a single record the processor wrote is clamped on the processor at submission |
 | `VICTORY_CARD_COPIES_JOINED=0` | The list that brings host copies in the card's memory up to date before a submission is a call of its own, as before. By default it goes in the submission's call |
-| `VICTORY_SLOT_HINT=0` | A shader finds a view's slot by the two probes of the table of slots, as before. By default it takes the slot the host wrote beside the record in its copy of the view heap when the record's key matches. Changes the shader cache key |
+| `VICTORY_SLOT_HINT=0` | A shader finds a view's slot by the two probes of the table of slots, as before. By default it takes the slot the host wrote beside the record in its copy of the view heap when the record's key matches. Changes the shader cache key. Off where `VICTORY_RECORD_PLACES` or `VICTORY_RECORD_RANGES` is set: they carry their words in the same bytes |
+| `VICTORY_EARLY_DEPTH=1` | Every pixel program that asks for the depth test before it runs (3,009 of 12,069) gets it. Off by default: only the cell-window prepass, as before. Not tried in a run. Changes the shader cache key |
 | `VICTORY_BLOCK_HANDLES=0` | A shader works out the view of a chunk of title memory at every access, as before. By default once per block for one address. Changes the shader cache key |
 | `VICTORY_BENCH=rt`, `VICTORY_BENCH=nort` | A benchmark run with fixed settings (4K, FSR quality, ray tracing on or off) that closes itself after `VICTORY_BENCH_MINUTES` (5); results in `local/benchmark/`. The `F1` menu's benchmark rows start the same run |
 | `VICTORY_KEYS_FILE=<file>` | Diagnostics build: holds the keys the file names, to drive a running game from a shell |

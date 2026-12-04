@@ -1114,13 +1114,32 @@ fn record(handle: u64, view: View) {
     #[cfg(windows)]
     if !matches!(view, View::Sampler(_) | View::ConsoleSampler(_)) {
         let [i, generation] = words_for(view.clone());
-        let words = [
-            VIEW_TAG,
-            i,
-            generation,
-            crate::records::describe(&view, i, generation),
-        ];
-        put_record(handle, words);
+        let mut word = crate::records::describe(&view, i, generation);
+        // The whole 32-byte slot in one store: this fork's shaders read the
+        // record in a copy that is brought up to date slot by slot
+        // (`records::round`), and a slot taken between a store of words 4 to
+        // 7 and a store of the head would show a new key beside an old
+        // record's places or range. Words 4 to 7: a buffer's range
+        // (`VICTORY_RECORD_RANGES`), else the places of its key
+        // (`VICTORY_RECORD_PLACES`) and what words 6 and 7 held.
+        let tail = match carry_ranges()
+            .then(|| crate::records::carried_range(&view))
+            .flatten()
+        {
+            Some((start, len)) => {
+                let (tail, high) =
+                    victory_shader::emit::record_range_words(i, generation, start, len);
+                word |= high;
+                tail
+            }
+            None => {
+                let places = victory_shader::emit::record_place_offsets(i, generation);
+                // SAFETY: a view's slot is 32 bytes.
+                let rest = unsafe { ((handle + 24) as *const [u32; 2]).read_unaligned() };
+                [places[0], places[1], rest[0], rest[1]]
+            }
+        };
+        put_whole_record(handle, [VIEW_TAG, i, generation, word], tail);
         mirror(handle);
         return;
     }
@@ -1132,9 +1151,33 @@ fn record(handle: u64, view: View) {
     mirror(handle);
 }
 
+/// The whole view record at `handle` (a 32-byte slot) in one 32-byte store
+/// (the build is x86-64-v3): no reader of whole slots sees the head of one
+/// record beside what another carried.
 #[cfg(windows)]
-pub(crate) fn put_record(handle: u64, words: [u32; 4]) {
-    unsafe { (handle as *mut [u32; 4]).write_unaligned(words) };
+fn put_whole_record(handle: u64, head: [u32; 4], tail: [u32; 4]) {
+    use std::arch::x86_64::{__m256i, _mm256_loadu_si256, _mm256_storeu_si256};
+    let words = [
+        head[0], head[1], head[2], head[3], tail[0], tail[1], tail[2], tail[3],
+    ];
+    // SAFETY: eight words of ours, and a view's slot of 32 bytes; AVX is
+    // part of the build's target.
+    unsafe {
+        let v = _mm256_loadu_si256(words.as_ptr().cast::<__m256i>());
+        _mm256_storeu_si256(handle as *mut __m256i, v);
+    }
+}
+
+/// Whether view records carry their buffers' ranges
+/// ([`victory_shader::emit::records_carry_ranges`]; a test's thread may say
+/// otherwise for itself).
+#[cfg(windows)]
+fn carry_ranges() -> bool {
+    #[cfg(test)]
+    if let Some(on) = tests::CARRY_RANGES_HERE.get() {
+        return on;
+    }
+    victory_shader::emit::records_carry_ranges()
 }
 
 #[cfg(windows)]
@@ -1625,6 +1668,78 @@ mod tests {
         assert_eq!(view(s3), view(s1));
         assert_eq!(view(at(0) + 8), None);
         heap[0] = 0;
+    }
+
+    #[cfg(windows)]
+    thread_local! {
+        /// For a test's thread alone: whether records carry their
+        /// buffers' ranges ([`carry_ranges`]).
+        pub(super) static CARRY_RANGES_HERE: std::cell::Cell<Option<bool>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    /// With `VICTORY_RECORD_RANGES` a buffer view's record carries the range a
+    /// program finds for it in the host's table, and its key, where the places
+    /// of the key were; a whole copy keeps them. Constant buffer views (named
+    /// whole) and records made with it off carry the places as before.
+    #[cfg(windows)]
+    #[test]
+    fn buffer_records_carry_their_range_when_asked() {
+        use victory_shader::emit::{RECORD_RANGE_HIGH, RECORD_RANGE_MARK, record_place_offsets};
+        let null = std::ptr::null();
+        let slots = [0u64; 3 * 4];
+        let at = |k: u64| slots.as_ptr() as u64 + 32 * k;
+        // SAFETY: the slots are 32 bytes each in `slots`.
+        let words = |handle: u64| unsafe { *(handle as *const [u32; 8]) };
+        // A raw view of placed buffer memory: 0x40 dwords from dword 3.
+        // (Words 1 and 13 of a buffer's description are not part of its
+        // shape: 0, as the record gives them back.)
+        let resource: [u32; 14] = std::array::from_fn(|k| match k {
+            0 => 1,
+            1 | 13 => 0,
+            _ => 0x3a00 + k as u32,
+        });
+        let mut desc = [0u32; 16];
+        (desc[1], desc[2], desc[4], desc[6], desc[8]) = (1, 0x1688, 3, 0x40, 1);
+        let address = 0x32_2100_0000u64;
+        (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
+        let start = address + 12;
+        CARRY_RANGES_HERE.set(Some(true));
+        create_placed_srv(null, &resource, &desc, at(0));
+        create_cbv(null, &[0x1000, 1, 256, 0], at(1));
+        CARRY_RANGES_HERE.set(Some(false));
+        create_placed_srv(null, &resource, &desc, at(2));
+        CARRY_RANGES_HERE.set(None);
+        let w = words(at(0));
+        assert_eq!(view(at(0)), Some(View::Placed(false, resource, desc)));
+        assert_eq!(
+            w[4..],
+            [start as u32, 0x100, w[1], w[2] ^ RECORD_RANGE_MARK],
+            "{w:x?}"
+        );
+        assert_eq!(w[3] >> RECORD_RANGE_HIGH & 0xFF, (start >> 32) as u32);
+        let c = words(at(1));
+        assert_eq!(
+            c[4..6],
+            record_place_offsets(c[1], c[2]),
+            "a constant buffer view"
+        );
+        let o = words(at(2));
+        assert_eq!(o[..3], w[..3]);
+        assert_eq!(
+            o[3],
+            w[3] & !(0xFF << RECORD_RANGE_HIGH),
+            "{:x} {:x}",
+            o[3],
+            w[3]
+        );
+        assert_eq!(
+            o[4..6],
+            record_place_offsets(o[1], o[2]),
+            "made with it off"
+        );
+        copy_simple(null, 1, at(2), at(0), 0);
+        assert_eq!(words(at(2)), w, "a whole copy");
     }
 
     /// Constant buffer views are named whole in their records: any address

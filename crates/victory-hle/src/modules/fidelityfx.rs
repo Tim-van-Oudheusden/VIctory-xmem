@@ -238,6 +238,7 @@ pub fn use_host_dir(dir: &Path) -> Result<(), String> {
     let (host, version) = load(dir)?;
     HOST.set(host)
         .map_err(|_| String::from("FidelityFX provider already initialized"))?;
+    victory_gpu::external::set_upscaler_version(version.clone());
     tracing::info!(folder = %dir.display(), version, "FidelityFX: selected PC upscaler");
     Ok(())
 }
@@ -339,6 +340,7 @@ fn select_version(query_fn: Call, device: &ID3D12Device) -> Result<(u64, String)
         ));
     }
     let mut available = Vec::new();
+    let mut fallback_3_1 = None;
     for (id, name) in ids.into_iter().zip(names).take(count as usize) {
         if !name.is_null() {
             // SAFETY: NUL-terminated name owned by the SDK.
@@ -348,8 +350,14 @@ fn select_version(query_fn: Call, device: &ID3D12Device) -> Result<(u64, String)
             if is_fsr_4_1(&name) {
                 return Ok((id, name));
             }
+            if name.starts_with("3.1.") {
+                fallback_3_1 = Some((id, name.clone()));
+            }
             available.push(name);
         }
+    }
+    if let Some(provider) = fallback_3_1 {
+        return Ok(provider);
     }
     Err(format!(
         "no FSR 4.1 provider for this adapter (available: {})",
@@ -450,7 +458,9 @@ extern "C" fn ffxCreateContext(
         .then(|| unsafe { CStr::from_ptr(version.name) }.to_string_lossy());
     if query_code != OK
         || version.id != host.provider_id
-        || !name.as_deref().is_some_and(is_fsr_4_1)
+        || !name
+            .as_deref()
+            .is_some_and(|n| is_fsr_4_1(n) || n.starts_with("3.1."))
     {
         tracing::warn!(
             query_code,
