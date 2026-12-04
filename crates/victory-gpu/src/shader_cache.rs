@@ -85,6 +85,10 @@ fn build() -> [u8; 32] {
             );
         }
         let mut bytes = format!("version {}", victory_shader::TRANSLATOR_VERSION).into_bytes();
+        // This fork's own number beside upstream's (`victory_shader::fork`).
+        bytes.extend_from_slice(
+            format!(" fork {}", victory_shader::FORK_TRANSLATOR_REVISION).as_bytes(),
+        );
         bytes.extend_from_slice(&FORMAT.to_le_bytes());
         bytes.extend_from_slice(&limit.to_le_bytes());
         // So are the switches of the ray tracing structures.

@@ -512,7 +512,7 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>, list: Option<PathBuf
         println!(
             "{refreshed} of {stale} translations an earlier build of the translator had cached translated again, {changed} came out different{}",
             if changed > 0 {
-                " (a change of the translator's output: victory_shader::TRANSLATOR_VERSION should have been bumped)"
+                " (a change of the translator's output: victory_shader::FORK_TRANSLATOR_REVISION should have been bumped)"
             } else {
                 ""
             }
