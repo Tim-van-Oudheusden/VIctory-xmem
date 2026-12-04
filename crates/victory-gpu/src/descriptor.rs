@@ -1151,11 +1151,6 @@ fn record(handle: u64, view: View) {
     mirror(handle);
 }
 
-#[cfg(windows)]
-pub(crate) fn put_record(handle: u64, words: [u32; 4]) {
-    unsafe { (handle as *mut [u32; 4]).write_unaligned(words) };
-}
-
 /// The whole view record at `handle` (a 32-byte slot) in one 32-byte store
 /// (the build is x86-64-v3): no reader of whole slots sees the head of one
 /// record beside what another carried.
