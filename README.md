@@ -199,7 +199,10 @@ start:
 | `VICTORY_SKIP_INTRO=1` | Skip the intro movie |
 | `MUTE=1` | No sound |
 
-Every other setting is listed under [All settings](#all-settings).
+Every other setting is listed under [All settings](#all-settings), and on two
+pages: [docs/SETTINGS.md](docs/SETTINGS.md) is upstream's reference, and
+[docs/SETTINGS-FORK.md](docs/SETTINGS-FORK.md) says which of its rows do
+nothing in this fork and lists the switches only this fork has.
 
 `F1` in the game opens a menu with these settings: it shows what is in
 `run.conf`, writes a change there and leaves your other lines alone; most
@@ -363,6 +366,17 @@ VICTORY_FRAME_INTERVAL_MS=10
   room.
 
 ## All settings
+
+The table below is this fork's own. Two pages go with it:
+
+- [docs/SETTINGS.md](docs/SETTINGS.md): upstream's settings reference, kept
+  here as upstream wrote it, with defaults and accepted values. Some of its
+  rows are for code this fork does not have.
+- [docs/SETTINGS-FORK.md](docs/SETTINGS-FORK.md): the rows of upstream's page
+  that do nothing here, and the switches upstream's page does not have.
+
+Diagnostics switches are in [docs/DIAGNOSTICS.md](docs/DIAGNOSTICS.md), also
+upstream's.
 
 | Setting | Effect |
 |---------|--------|
