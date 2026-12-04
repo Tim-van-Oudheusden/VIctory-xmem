@@ -3483,3 +3483,48 @@ log for the first time.
 - Calls to the queue halved (the compute flights go in their own call, and the joints).
 - Next, one at a time beside this run: `VICTORY_COMPUTE_QUEUE=0` (no new key: what the queue costs or gives
   the card), then `VICTORY_SLOT_HINT=0` (a new key: `shaders` and `warm`).
+
+### Lever A by itself, with the card's registers (`play-20261204-142938` and `play-20261204-143608`)
+
+The plan's point is a fuller card, so the ruler is the card's own registers (`local/perf/gpu-status.py`,
+500 a second for 125 s from the go mark) and its power, beside the frame. Two runs on one build, every
+lever on; the second with `VICTORY_COMPUTE_QUEUE=0`, nothing else changed. Both with
+`VICTORY_PRESENT_TIMING=1`. The register sample of 2026-12-01 (`gpu-status-20261201-022210`, `main` of that
+day) is beside them for the order of things only: another build.
+
+| Share of the time | 12-01 | Queue off (`-143608`, go 13:38:38) | Queue on (`-142938`, go 13:32:05) |
+|---|---|---|---|
+| graphics engine has work (`GUI_ACTIVE`) | 85.3 % | 90.4 % | 86.8 % |
+| shader launch busy (`SPI_BUSY`) | 79.7 % | 86.0 % | 81.9 % |
+| engine active with shading | 80.2 % | 86.7 % | 82.4 % |
+| engine idle, nothing shading | 14.7 % | 9.6 % | 13.2 % |
+| compute command processor busy (`CPC_BUSY`) | 0.3 % | 0.4 % | 9.0 % |
+| graphics command processor busy (`CPG_BUSY`) | 84.3 % | 89.5 % | 77.9 % |
+| the engine waiting for shaders to drain (`ME_WAITING_ON_PARTIAL_FLUSH`) | 33.9 % | 37.9 % | 30.2 % |
+| an end-of-pipe event pending | 12.3 % | 15.3 % | 14.2 % |
+
+| Figure, walk / drive | Queue off | Queue on |
+|---|---|---|
+| frame time at 9,500 draws | 31.1 / 36.9 ms | 33.2 / 37.2 ms |
+| every second: 95th; 99th | 42.3; 43.3 ms | 44.2; 47.0 ms |
+| every frame: 1 % low; over 60 ms | 12.6 fps; 2.1 % | 11.7 fps; 2.9 % |
+| power; shader clock | 209 / 193 W; 2,740 / 2,700 MHz | 200 / 192 W; 2,718 / 2,715 MHz |
+| the records' wait; calls to the queue a frame | 6.1 ms; 18.7 | 6.1 ms; 8.8 |
+
+- Lever A does what it was built for in the registers: the compute processor carries the title's compute
+  (9 % of the time where 0.4), and the graphics side drains less (30.2 % where 37.9).
+- And the card is emptier for it: with the queue on, nothing shades 13.2 % of the time where 9.6, shader
+  launch is busy 4 points less, the card draws 9 W less on the walk, and the walk's frame is 2.1 ms longer
+  at the same draws. What the graphics side no longer drains, it now spends with no work at all: the
+  queues hand over to each other through fences, compute waiting for direct 12 times a frame and direct
+  for compute 5 (`play-20261204-141829`), and while one waits for the other nothing of the first runs
+  [inference for "while": the registers are a share of the time, not a timeline]. Section 10 named this
+  bound before anything was built: the title's queues take turns 13 times a frame through value waits.
+- So on this title the compute queue costs: 2.1 ms on the walk, 0.3 on the drive, and a worse 1 % low.
+  It stays in the tree, off by default, until a way exists to overlap without the hand-overs (the title's
+  own wait points are what decide it).
+- Lever B in the registers: with the queue off, the drain share on this build is 37.9 %, above 12-01's 33.9
+  [another build and day: not a comparison of B]. The narrowed waits of ours did not lower it: most of the
+  drain is the title's own 830 barriers a frame [inference], which no lever here touches.
+- Against `main` (`-002052`, 31.2 / 35.4 ms): the walk the same with the queue off, the drive 1.5 ms slower;
+  the records' wait is still 6.1 ms where 1.2.
