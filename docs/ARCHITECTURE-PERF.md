@@ -3409,3 +3409,43 @@ passed. `shaders`: 25,694 in 64 s; `warm`: 99,326 made in 595 s, none bad.
 - No copy of a second and more; no hang.
 - Next, in order: `VICTORY_SLOT_HINT=0` for one run (does the records' wait go back to 1.3 ms, and the
   frame with it); stage 2's `wait_through` when no flight up to the cut is in the air yet.
+
+### `perf-processing` taken in, and the two mended (merge 4113863)
+
+- `perf-processing` is merged into this branch whole: `tools/analyze.py` by frames (every second's frame
+  time from the sender line or the new `stats: clock` fields, 95th and 99th, seconds late by 45 to 100 ms;
+  every frame and the 1 % low with `VICTORY_PRESENT_TIMING=1`), upstream's translator round with the fork's
+  own revision beside upstream's number, the records pair (off), the multiply-add rounded once, cache
+  pruning, residency candidates on a wave's tick, the FSR 3.1 fallback. Its early depth test is off unless
+  `VICTORY_EARLY_DEPTH=1`. Its arena batch (upstream's 2533c7c) goes: B8 here does the same.
+- The compute queue's hang: a flight is noted in `in_air` before its number is made known
+  (`Host::flight_begins`, before `image_fence::sending`), so a wait for it waits on its own queue's fence;
+  the newest flight of each queue is still noted after the send, so a flight never waits for itself.
+  [inference: read, not traced; the run says it.]
+- The slot hints' round: with hints, a slot of the copy is written once, whole, in one 32-byte store
+  (`records::put_slot`), from the record as `told_at` read it and its hint; before, the run was copied and a
+  16-byte hint then stored beside each record told, 206,000 a frame, into card memory. A hint is written
+  only where the shaders read it: off with `VICTORY_RECORD_PLACES` or `VICTORY_RECORD_RANGES`, which carry
+  their words in the same bytes.
+- Checked: built for Windows, no warning; `victory-shader` 417 passed, 0 failed (the multiply-add test
+  passes); `victory-gpu` and `victory-hle` their known 6 and 5; the card test;
+  `records_slot_with_and_without_its_hint`.
+
+### What the next run should show
+
+Every lever of the branch on, the compute queue included, after `shaders` and `warm` (a new key), beside
+`play-20261204-132133` (compute queue off, the slow round) and `play-20261204-002052` (`main`), walk / drive:
+
+| Figure | `-002052` | `-132133` | Expected |
+|---|---|---|---|
+| the game through the world's loading | yes | yes (queue off) | yes, with the queue on |
+| the submitting thread's wait for the heaps' records | 1.30 / 1.20 ms | 18.6 / 18.6 ms | near 1.3 ms |
+| frame time at 9,500 draws | 31.2 / 35.4 ms | 31.3 / 37.2 ms | under `-002052` by what the narrowed waits and the compute queue give; how much is what the run measures |
+| every second: 95th; 99th | 39.5; 41.3 ms | 42.9; 48.4 ms | under `-132133` |
+| full waits of ours a frame | 88 / 102 | 19 / 19 | about 19 |
+| host compute queue: flights a frame; direct flights while one is in the air | | queue off | flights each frame; the second the overlap section 10 never measured |
+| slot hints written a frame | | 32,756 / 29,311 | about the same |
+| the picture | | | the same; if not, `VICTORY_COMPUTE_QUEUE=verify` first, then each lever's `=0` |
+
+The new figures of `tools/analyze.py` (every second, the long frames counted every frame) are in this run's
+log for the first time.
