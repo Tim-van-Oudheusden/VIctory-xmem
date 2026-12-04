@@ -255,6 +255,38 @@ VICTORY_WARM_SYNC=
 # label: Keep command memory
 VICTORY_KEEP_HOST_BUFFERS=
 
+# Shaders find a texture's view at the places its record carries instead of
+# hashing its key; 2: typed buffers too. Experimental; shaders are prepared
+# again once after a change.
+# choices: 1|2
+# label: Faster texture lookup
+VICTORY_RECORD_PLACES=
+
+# Shaders read raw buffers (constant buffers among them) by their record
+# alone. Experimental; shaders are prepared again once after a change.
+# label: Faster buffer lookup
+VICTORY_RECORD_RANGES=
+
+# Uniform descriptor selection for guest loads with an address proven the same
+# for the whole dispatch. Experimental.
+# label: Uniform memory loads
+VICTORY_UNIFORM_GUEST_LOADS=
+
+# Group up to eight consecutive guest loads with a proven common page.
+# Experimental.
+# label: Grouped memory loads
+VICTORY_CLUSTER_GUEST_LOADS=
+
+# Decoration bakes: prepare only their named textures when the layout is fully
+# recognized. Experimental.
+# label: Lighter decoration bakes
+VICTORY_BAKE_SOURCES_ONLY=
+
+# Ray tracing: after shader faults, show up to four following 4 MiB cells
+# ahead of need. Experimental.
+# label: Ray tracing look-ahead
+VICTORY_BVH_LOOKAHEAD=
+
 # group: Misc
 
 # PC-style keyboard and mouse controls (see Controls in the README).
