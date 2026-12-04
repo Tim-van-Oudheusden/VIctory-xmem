@@ -58,7 +58,53 @@ pub(crate) struct Host {
     /// The adapter the device is on, for its memory budget
     /// ([`Host::video_memory`]); `None` if the system does not name it.
     adapter: Option<IDXGIAdapter3>,
+    /// The host compute queue the title's compute lists go to, beside the
+    /// direct queue ([`compute_queue_on`]); `None` without it.
+    compute: Option<ComputeSide>,
+    /// Flights sent and not known done, with the queue each went to
+    /// ([`Host::completed_through`]).
+    in_air: Mutex<InAir>,
 }
+
+/// The host compute queue and what orders it against the direct queue.
+///
+/// Flights keep one numbering. The direct queue signals `Host::fence` with
+/// the numbers of its flights, the compute queue `fence` here with the
+/// numbers of its own: each fence says which of its queue's flights are
+/// done, and [`Host::completed_through`] which of all. The queues wait for
+/// each other on the card only where the title asks it, at a wait for a
+/// memory value ([`HostList::after_value`]): a part behind one waits for
+/// every flight of the other queue sent before it.
+pub(crate) struct ComputeSide {
+    queue: ID3D12CommandQueue,
+    fence: ID3D12Fence,
+    /// Signalled by the direct queue behind the preludes of a compute
+    /// flight (their transitions, uploads and copies need it), waited for
+    /// by the compute queue before the flight's lists.
+    preludes: ID3D12Fence,
+    prelude_value: std::sync::atomic::AtomicU64,
+    /// Signalled by the compute queue behind each part of a flight: the
+    /// prelude of a later part waits for it on the direct queue.
+    parts: ID3D12Fence,
+    parts_value: std::sync::atomic::AtomicU64,
+}
+
+/// Flights sent and not known done (oldest first): number, and whether on
+/// the compute queue; the newest of each queue.
+#[derive(Default)]
+struct InAir {
+    flights: std::collections::VecDeque<(u64, bool)>,
+    last_direct: u64,
+    last_compute: u64,
+}
+
+/// Since the last frame line: flights sent to the compute queue, waits of
+/// one queue for the other on the card (direct for compute, compute for
+/// direct), and compute flights whose preludes went to the direct queue.
+/// The last: direct flights sent while a compute flight was in the air,
+/// what the two queues may overlap.
+pub(crate) static COMPUTE_FLIGHTS: [std::sync::atomic::AtomicU64; 5] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
 // SAFETY: D3D12 devices, queues, fences and descriptor heaps are
 // free-threaded; the event handle is only waited on under `submitted`.
@@ -945,6 +991,7 @@ fn create() -> windows::core::Result<Host> {
             );
         }
         tracing::info!("host D3D12 device ready");
+        let compute = compute_side(&device);
         Ok(Host {
             device,
             queue,
@@ -960,11 +1007,306 @@ fn create() -> windows::core::Result<Host> {
             next_rtv: AtomicU32::new(0),
             presenter: Mutex::new(None),
             adapter,
+            compute,
+            in_air: Mutex::default(),
         })
     }
 }
 
+/// The host compute queue and its fences, when [`compute_queue_on`].
+fn compute_side(device: &ID3D12Device) -> Option<ComputeSide> {
+    if !compute_queue_on() {
+        return None;
+    }
+    // SAFETY: plain object creation.
+    let made: windows::core::Result<ComputeSide> = unsafe {
+        (|| {
+            let queue: ID3D12CommandQueue =
+                device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_COMPUTE,
+                    ..Default::default()
+                })?;
+            name(&queue, || "victory host compute queue".into());
+            Ok(ComputeSide {
+                queue,
+                fence: device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?,
+                preludes: device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?,
+                prelude_value: std::sync::atomic::AtomicU64::new(0),
+                parts: device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?,
+                parts_value: std::sync::atomic::AtomicU64::new(0),
+            })
+        })()
+    };
+    match made {
+        Ok(side) => {
+            tracing::info!(mode = ?compute_queue_mode(), "the title's compute lists go to a host compute queue");
+            Some(side)
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "no host compute queue: the title's compute lists go to the direct queue");
+            None
+        }
+    }
+}
+
 impl Host {
+    /// Whether flight `number` (on the compute queue if `compute`) is done.
+    fn flight_done(&self, number: u64, compute: bool) -> bool {
+        // SAFETY: plain queries.
+        unsafe {
+            match (&self.compute, compute) {
+                (Some(side), true) => side.fence.GetCompletedValue() >= number,
+                _ => self.fence.GetCompletedValue() >= number,
+            }
+        }
+    }
+
+    /// The newest flight number of which it and all before it are done.
+    /// With one queue it is what its fence has reached.
+    pub(crate) fn completed_through(&self) -> u64 {
+        if self.compute.is_none() {
+            // SAFETY: a plain query.
+            return unsafe { self.fence.GetCompletedValue() };
+        }
+        let mut air = self.in_air.lock().unwrap_or_else(|e| e.into_inner());
+        while let Some(&(n, compute)) = air.flights.front() {
+            if !self.flight_done(n, compute) {
+                return n - 1;
+            }
+            air.flights.pop_front();
+        }
+        air.last_direct.max(air.last_compute)
+    }
+
+    /// Waits on this thread until flight `n` and all before it are done.
+    pub(crate) fn wait_through(&self, n: u64) {
+        loop {
+            if self.completed_through() >= n {
+                return;
+            }
+            let first = {
+                let air = self.in_air.lock().unwrap_or_else(|e| e.into_inner());
+                air.flights.front().copied()
+            };
+            let Some((at, compute)) = first.filter(|f| f.0 <= n) else {
+                // SAFETY: a plain wait on our own fence.
+                if unsafe { self.fence.SetEventOnCompletion(n, HANDLE::default()) }.is_err() {
+                    return;
+                }
+                continue;
+            };
+            let fence = match (&self.compute, compute) {
+                (Some(side), true) => &side.fence,
+                _ => &self.fence,
+            };
+            // SAFETY: a plain wait on our own fence.
+            if unsafe { fence.SetEventOnCompletion(at, HANDLE::default()) }.is_err() {
+                return;
+            }
+        }
+    }
+
+    /// Before a direct flight: a part behind waits for memory values waits
+    /// on the card for every compute flight sent before it, which may write
+    /// what it waits for ([`ComputeSide`]). With `VICTORY_COMPUTE_QUEUE=verify`
+    /// every direct flight does.
+    ///
+    /// # Safety
+    /// The submission lock is held.
+    unsafe fn wait_for_compute(&self, runs: &[&HostList]) {
+        let Some(side) = &self.compute else { return };
+        let verify = compute_queue_mode() == ComputeQueue::Verify;
+        if !verify && !runs.iter().any(|r| r.after_value()) {
+            return;
+        }
+        let (_, last_compute) = self.last_flights();
+        // SAFETY: a plain query.
+        if last_compute == 0 || unsafe { side.fence.GetCompletedValue() } >= last_compute {
+            return;
+        }
+        // SAFETY: our own queue and fence.
+        if unsafe { self.queue.Wait(&side.fence, last_compute) }.is_ok() {
+            COMPUTE_FLIGHTS[1].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Sends a flight of lists made for the compute queue: `lists` cut into
+    /// `segments` (ranges of it; whether a part stands behind waits for
+    /// memory values does not change what is done here: see below). In each,
+    /// the direct lists (preludes: transitions, uploads, copies a compute
+    /// list may not make) go to the direct queue first. Before its first
+    /// part, and after any direct lists, the direct queue signals the
+    /// preludes' fence and the compute queue waits for it: that signal is
+    /// behind everything sent to the direct queue so far, the copies that
+    /// brought host copies up to date for this flight (`card_before`) and
+    /// the flights that wrote what a wait for a value stands at included. So
+    /// a compute flight runs beside the direct flights sent after it, not
+    /// before. The compute lists of each part are a call of their own (the
+    /// call's start orders it after the part before, as a joint did); a
+    /// later part's preludes wait on the direct queue for the parts before
+    /// them. The compute queue signals its fence with `n`.
+    ///
+    /// # Safety
+    /// The submission lock is held; closed lists.
+    unsafe fn send_compute(
+        &self,
+        lists: Vec<Option<ID3D12CommandList>>,
+        segments: &[(std::ops::Range<usize>, bool)],
+        n: u64,
+    ) -> windows::core::Result<()> {
+        let Some(side) = &self.compute else {
+            return Err(windows::core::Error::empty());
+        };
+        COMPUTE_FLIGHTS[0].fetch_add(1, Ordering::Relaxed);
+        let verify = compute_queue_mode() == ComputeQueue::Verify;
+        // The value of `side.parts` the last part of this flight signalled.
+        let mut part_done = 0u64;
+        for (i, (range, _after_value)) in segments.iter().enumerate() {
+            let (direct, compute): (Vec<_>, Vec<_>) =
+                lists[range.clone()].iter().cloned().partition(|l| {
+                    l.as_ref().is_some_and(|l| {
+                        // SAFETY: a plain query of a live list.
+                        (unsafe { l.GetType() }) != D3D12_COMMAND_LIST_TYPE_COMPUTE
+                    })
+                });
+            // SAFETY: the caller's; our own queues and fences.
+            unsafe {
+                if !direct.is_empty() {
+                    // A prelude of a later part waits for the parts before it:
+                    // it may move what they read.
+                    if part_done > 0 {
+                        self.queue.Wait(&side.parts, part_done)?;
+                    }
+                    self.queue.ExecuteCommandLists(&direct);
+                    COMPUTE_FLIGHTS[3].fetch_add(1, Ordering::Relaxed);
+                }
+                if i == 0 || !direct.is_empty() {
+                    let k = side.prelude_value.fetch_add(1, Ordering::Relaxed) + 1;
+                    self.queue.Signal(&side.preludes, k)?;
+                    side.queue.Wait(&side.preludes, k)?;
+                    COMPUTE_FLIGHTS[2].fetch_add(1, Ordering::Relaxed);
+                }
+                if !compute.is_empty() {
+                    side.queue.ExecuteCommandLists(&compute);
+                    part_done = side.parts_value.fetch_add(1, Ordering::Relaxed) + 1;
+                    side.queue.Signal(&side.parts, part_done)?;
+                }
+            }
+        }
+        // SAFETY: our own queue and fence.
+        unsafe {
+            side.queue.Signal(&side.fence, n)?;
+            if verify {
+                // The direct queue goes on only once this flight is done: the
+                // order of one queue, with the lists of two.
+                self.queue.Wait(&side.fence, n)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Sends a flight whose lists were made for both queues: in order, each
+    /// run of lists of one kind (or between two cuts) a call on its queue,
+    /// waiting on the card for the run before when that went to the other
+    /// queue (a first run on the compute queue for the direct queue's work
+    /// sent before it). The queue of the last run signals its fence with `n`
+    /// ([`Host::switching_ends_on_compute`] says which).
+    ///
+    /// # Safety
+    /// The submission lock is held; closed lists.
+    unsafe fn send_switching(
+        &self,
+        lists: Vec<Option<ID3D12CommandList>>,
+        cuts: &[usize],
+        n: u64,
+    ) -> windows::core::Result<()> {
+        let Some(side) = &self.compute else {
+            return Err(windows::core::Error::empty());
+        };
+        let on_compute = |l: &Option<ID3D12CommandList>| {
+            // SAFETY: a plain query of a live list.
+            l.as_ref()
+                .is_some_and(|l| (unsafe { l.GetType() }) == D3D12_COMMAND_LIST_TYPE_COMPUTE)
+        };
+        let mut runs: Vec<(bool, Vec<Option<ID3D12CommandList>>)> = Vec::new();
+        for (i, l) in lists.into_iter().enumerate() {
+            let kind = on_compute(&l);
+            match runs.last_mut() {
+                Some((k, run)) if *k == kind && !cuts.contains(&i) => run.push(l),
+                _ => runs.push((kind, vec![l])),
+            }
+        }
+        let mut last: Option<bool> = None;
+        for (compute, run) in &runs {
+            // SAFETY: the caller's; our own queues and fences.
+            unsafe {
+                match (last, *compute) {
+                    // A compute run waits for everything sent to the direct
+                    // queue before it, as in `send_compute`.
+                    (None | Some(false), true) => {
+                        let k = side.prelude_value.fetch_add(1, Ordering::Relaxed) + 1;
+                        self.queue.Signal(&side.preludes, k)?;
+                        side.queue.Wait(&side.preludes, k)?;
+                    }
+                    (Some(true), false) => {
+                        let k = side.parts_value.fetch_add(1, Ordering::Relaxed) + 1;
+                        side.queue.Signal(&side.parts, k)?;
+                        self.queue.Wait(&side.parts, k)?;
+                    }
+                    _ => {}
+                }
+                if *compute {
+                    side.queue.ExecuteCommandLists(run);
+                } else {
+                    self.queue.ExecuteCommandLists(run);
+                }
+            }
+            last = Some(*compute);
+        }
+        SWITCHING_LAST.store(last == Some(true), Ordering::Relaxed);
+        // SAFETY: our own queues and fences.
+        unsafe {
+            if last == Some(true) {
+                side.queue.Signal(&side.fence, n)
+            } else {
+                self.queue.Signal(&self.fence, n)
+            }
+        }
+    }
+
+    /// Whether the last [`Host::send_switching`] ended on the compute queue.
+    fn switching_ends_on_compute(&self) -> bool {
+        SWITCHING_LAST.load(Ordering::Relaxed)
+    }
+
+    /// Notes flight `n` sent, to the compute queue if `compute`.
+    fn flight_sent(&self, n: u64, compute: bool) {
+        if self.compute.is_none() {
+            return;
+        }
+        let mut air = self.in_air.lock().unwrap_or_else(|e| e.into_inner());
+        if !compute
+            && air
+                .flights
+                .iter()
+                .any(|&(f, c)| c && !self.flight_done(f, true))
+        {
+            COMPUTE_FLIGHTS[4].fetch_add(1, Ordering::Relaxed);
+        }
+        air.flights.push_back((n, compute));
+        if compute {
+            air.last_compute = n;
+        } else {
+            air.last_direct = n;
+        }
+    }
+
+    /// The newest flights sent to the direct queue and to the compute queue.
+    fn last_flights(&self) -> (u64, u64) {
+        let air = self.in_air.lock().unwrap_or_else(|e| e.into_inner());
+        (air.last_direct, air.last_compute)
+    }
+
     /// The driver's version, as the system counts it (0: not known).
     pub(crate) fn adapter_id(&self) -> [u8; 16] {
         let desc = self
@@ -1321,6 +1663,10 @@ pub(crate) struct HostList {
     /// What records clamped on the CPU charged the list's budget since its
     /// reset (`crate::draw`'s `cpu_clamped`).
     cpu_budget: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// The list is a part of a title list behind waits for memory values:
+    /// on the card it waits for the other queue's flights sent before it
+    /// ([`ComputeSide`]).
+    after_value: std::sync::atomic::AtomicBool,
     allocator: Mutex<Aged>,
     /// With barriers held and joined (`rec`).
     pub(crate) list: rec::Rec,
@@ -1415,18 +1761,50 @@ pub(crate) fn compute_queue_mode() -> ComputeQueue {
 }
 
 /// The D3D12 type a host list for a title list of `kind` is made as: a
-/// compute list for a title compute list when [`compute_queue_on`], else a
-/// direct list.
+/// compute list for a title compute list when [`compute_queue_on`] (and no
+/// [`compute_fallback`] happened), else a direct list.
 pub(crate) fn made_for(kind: u32) -> u8 {
-    if kind == 2 && compute_queue_on() {
+    if kind == 2 && compute_queue_on() && !COMPUTE_FALLBACK.load(Ordering::Relaxed) {
         2
     } else {
         0
     }
 }
 
+/// A list made for the compute queue was asked for what only a direct list
+/// does (copies of depth textures, passes that draw): from here on the
+/// title's compute lists are made as direct lists and go to the direct
+/// queue, as without the compute queue.
+static COMPUTE_FALLBACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// [`COMPUTE_FALLBACK`], said once with what asked for it.
+pub(crate) fn compute_fallback(why: &str) {
+    if !COMPUTE_FALLBACK.swap(true, Ordering::Relaxed) {
+        tracing::warn!(
+            why,
+            "a list made for the host compute queue needs a direct list's work: the title's compute lists go to \
+             the direct queue from here on (that list ran without it)"
+        );
+    }
+}
+
+/// The resource states a list made for the compute queue may move a
+/// texture to: constant buffer, unordered access, non-pixel shader
+/// resource, indirect argument, copy destination and source.
+pub(crate) const COMPUTE_STATES: u32 = 0x1 | 0x8 | 0x40 | 0x200 | 0x400 | 0x800;
+
 /// What a list counts as run before its first wait ([`HostList::since_wait`]).
 const RAN_AT_START: u8 = crate::waits::SHADERS | crate::waits::COPIES;
+
+/// [`RAN_AT_START`] for a list made as D3D12 type `made_as`: no draws on the
+/// compute queue.
+fn ran_at_start(made_as: u8) -> u8 {
+    if made_as == 2 {
+        crate::waits::COMPUTE | crate::waits::COPIES
+    } else {
+        RAN_AT_START
+    }
+}
 
 impl HostList {
     /// `stages` (`crate::waits` bits) ran in the list.
@@ -1439,6 +1817,9 @@ impl HostList {
         let mut done = stages;
         if stages & crate::waits::EVERY != 0 {
             done = RAN_AT_START;
+        }
+        if self.made_as == 2 {
+            done |= crate::waits::DRAWS;
         }
         self.ran.fetch_and(!done, Ordering::Relaxed);
     }
@@ -1457,6 +1838,16 @@ impl HostList {
     /// The D3D12 type it was made as: 0 direct, 2 compute.
     pub(crate) fn made_as(&self) -> u8 {
         self.made_as
+    }
+
+    /// The list stands behind waits for memory values (`crate::queue::behind`).
+    pub(crate) fn mark_after_value(&self) {
+        self.after_value.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether it stands behind waits for memory values.
+    pub(crate) fn after_value(&self) -> bool {
+        self.after_value.load(Ordering::Relaxed)
     }
 
     /// The budget records clamped on the CPU charge, shared with the steps
@@ -1734,7 +2125,7 @@ pub(crate) static PRELUDE_POOL_STATS: [std::sync::atomic::AtomicU64; 3] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
 fn take_prelude(host: &Host) -> Option<Pooled> {
-    let completed = unsafe { host.fence.GetCompletedValue() };
+    let completed = host.completed_through();
     let taken = {
         let mut pool = PRELUDE_POOL.lock().unwrap_or_else(|e| e.into_inner());
         pool.iter()
@@ -1871,6 +2262,41 @@ fn joints_by_kind() -> bool {
 /// Since the last frame line: joints that waited for compute only.
 pub(crate) static JOINTS_BY_KIND: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
+
+/// Whether the last flight [`Host::send_switching`] sent ended on the compute
+/// queue (behind the submission lock).
+static SWITCHING_LAST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The parts of a flight of `len` lists cut at `cuts` (places in the lists,
+/// ascending), each with whether a run of it stands behind waits for memory
+/// values ([`HostList::after_value`]); `parts` are the runs the cuts begin.
+fn segments_of(
+    runs: &[&HostList],
+    parts: &[usize],
+    cuts: &[usize],
+    len: usize,
+) -> Vec<(std::ops::Range<usize>, bool)> {
+    let mut out = Vec::new();
+    let mut from = 0;
+    let mut run_from = 0;
+    let bounds: Vec<(usize, usize)> = cuts
+        .iter()
+        .copied()
+        .zip(parts.iter().copied())
+        .chain([(len, runs.len())])
+        .collect();
+    for (to, run_to) in bounds {
+        let after = runs[run_from.min(runs.len())..run_to.min(runs.len())]
+            .iter()
+            .any(|r| r.after_value());
+        if from < to {
+            out.push((from..to, after));
+        }
+        from = to;
+        run_from = run_to;
+    }
+    out
+}
 
 /// For each cut of `parts` (run indices, ascending), whether every run
 /// between the cut before it (or the first run) and it is a title compute
@@ -2846,9 +3272,27 @@ fn relay_spent(which: usize, from: crate::clock::Instant) -> crate::clock::Insta
 /// `completed`: everything ahead of the first flight it has not run. A
 /// later flight never lands before an earlier one, and what follows a
 /// flight (its bottom-of-pipe writes, signals) never before the flight.
+#[cfg(test)]
 fn landable(line: &[Option<u64>], completed: u64) -> usize {
+    let line: Vec<Option<(u64, bool)>> = line.iter().map(|f| f.map(|f| (f, false))).collect();
+    landable_by(&line, completed, 0)
+}
+
+/// As [`landable`], with flights on two queues: a flight on the compute
+/// queue (`true`) is done when that queue's fence reached its value
+/// (`compute_completed`), one on the direct queue when the host's fence did.
+/// Flights still land in the order they were sent.
+fn landable_by(line: &[Option<(u64, bool)>], completed: u64, compute_completed: u64) -> usize {
     line.iter()
-        .position(|f| f.is_some_and(|f| f > completed))
+        .position(|f| {
+            f.is_some_and(|(f, compute)| {
+                f > if compute {
+                    compute_completed
+                } else {
+                    completed
+                }
+            })
+        })
         .unwrap_or(line.len())
 }
 
@@ -3020,6 +3464,8 @@ fn placed_landed(finished: u64) {
 struct Sent {
     /// Its number among the submissions started.
     number: u64,
+    /// Sent to the host compute queue ([`ComputeSide`]).
+    compute: bool,
     card: Option<CardPlan>,
     /// Title-memory ranges written when its shader textures are copied back.
     texture_back_ranges: Vec<(usize, usize)>,
@@ -3077,8 +3523,10 @@ struct Sent {
 /// runs, not when the list is submitted).
 struct Flight {
     number: u64,
-    /// The value signalled on the host's fence behind it.
+    /// The value signalled on the host's fence behind it (on the compute
+    /// queue's fence if `compute`).
     fence: u64,
+    compute: bool,
     lists: Vec<crate::list::Detached>,
     order: Vec<usize>,
     card: Option<CardPlan>,
@@ -3686,20 +4134,24 @@ fn relay_worker() {
                     line = RELAY_MOVED.wait(line).unwrap_or_else(|e| e.into_inner());
                     continue;
                 }
-                let fences: Vec<Option<u64>> = line
+                let fences: Vec<Option<(u64, bool)>> = line
                     .line
                     .iter()
                     .map(|l| match l {
-                        Late::Run(flight) => Some(flight.fence),
+                        Late::Run(flight) => Some((flight.fence, flight.compute)),
                         _ => None,
                     })
                     .collect();
-                // SAFETY: a plain query.
+                // SAFETY: plain queries.
                 let completed = unsafe { host.fence.GetCompletedValue() };
-                let n = landable(&fences, completed);
+                let compute_completed = host
+                    .compute
+                    .as_ref()
+                    .map_or(0, |side| unsafe { side.fence.GetCompletedValue() });
+                let n = landable_by(&fences, completed, compute_completed);
                 if n == 0 {
                     // The first thing is a flight the card has not run.
-                    break Err(fences[0].unwrap_or(0));
+                    break Err(fences[0].unwrap_or((0, false)));
                 }
                 line.settling = true;
                 let items: Vec<Late> = line.line.drain(..n).collect();
@@ -3715,13 +4167,18 @@ fn relay_worker() {
         };
         match next {
             Ok(items) => host.relay_land(items),
-            Err(target) => {
+            Err((target, compute)) => {
                 let waiting = crate::clock::Instant::now();
                 #[cfg(feature = "diagnostics")]
                 let _card = crate::timeline::card_wait(Some(target));
+                // The fence of the queue the flight went to.
+                let fence = match (&host.compute, compute) {
+                    (Some(side), true) => &side.fence,
+                    _ => &host.fence,
+                };
                 // SAFETY: the host's fence and this thread's event.
                 let waited = unsafe {
-                    host.fence.SetEventOnCompletion(target, event).map(|()| {
+                    fence.SetEventOnCompletion(target, event).map(|()| {
                         WaitForSingleObject(event, INFINITE);
                     })
                 };
@@ -3804,6 +4261,22 @@ fn late_line(frames: f64) {
             take(&crate::draw::CPU_CLAMPED),
             take(&crate::draw::CPU_REFUSED),
         );
+        let [flights, direct_waits, compute_waits, preludes, beside] =
+            COMPUTE_FLIGHTS.each_ref().map(take);
+        if flights > 0.0 || compute_queue_on() {
+            tracing::info!(
+                "host compute queue per frame: {flights:.1} flights; the direct queue waited on the card for it \
+                 {direct_waits:.1} times, it for the direct queue {compute_waits:.1}; {preludes:.1} of its flights \
+                 had preludes on the direct queue; {beside:.1} direct flights went while one of its was in the \
+                 air (VICTORY_COMPUTE_QUEUE {:?}{})",
+                compute_queue_mode(),
+                if COMPUTE_FALLBACK.load(Ordering::Relaxed) {
+                    ", fallen back to the direct queue"
+                } else {
+                    ""
+                }
+            );
+        }
     }
     {
         let r: Vec<f64> = RELAY_STATS
@@ -4208,10 +4681,11 @@ impl Host {
                 batch_args: Mutex::default(),
                 coming: Mutex::default(),
                 arena_uses: Default::default(),
-                ran: std::sync::atomic::AtomicU8::new(RAN_AT_START),
+                ran: std::sync::atomic::AtomicU8::new(ran_at_start(kind)),
                 title_kind: std::sync::atomic::AtomicU8::new(0),
                 made_as: kind,
                 cpu_budget: Default::default(),
+                after_value: Default::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
                 title_calls: std::sync::atomic::AtomicU64::new(0),
                 indirect_run: Mutex::default(),
@@ -4503,7 +4977,15 @@ impl Host {
     fn send_late(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, parts: &[usize]) {
         // The texture passes' lists that wait (`crate::texture::pass`) go
         // with it, ahead of the title's.
-        let riders = crate::texture::pass::take();
+        // (Not with lists made for the compute queue: riders are direct.)
+        let compute_run = self.compute.is_some()
+            && !order.is_empty()
+            && order.iter().all(|&i| lists[i].host().made_as() == 2);
+        let riders = if compute_run {
+            Vec::new()
+        } else {
+            crate::texture::pass::take()
+        };
         let sent = {
             let runs: Vec<&HostList> = riders
                 .iter()
@@ -4536,6 +5018,7 @@ impl Host {
             items.push(Late::Run(Flight {
                 number: sent.number,
                 fence: *submitted,
+                compute: sent.compute,
                 lists,
                 order,
                 card: sent.card,
@@ -4586,6 +5069,7 @@ impl Host {
             items.push(Late::Run(Flight {
                 number,
                 fence: *submitted,
+                compute: sent.compute,
                 lists: Vec::new(),
                 order: Vec::new(),
                 card: sent.card,
@@ -4839,44 +5323,63 @@ impl Host {
             let ordered = cuts.windows(2).all(|w| w[0] < w[1])
                 && cuts.first().is_some_and(|&c| c > 0)
                 && cuts.last().is_some_and(|&c| c < lists.len());
+            let on_compute =
+                self.compute.is_some() && !runs.is_empty() && runs.iter().all(|r| r.made_as() == 2);
+            // Lists made for both queues in one submission (around a
+            // fallback, `compute_fallback`): each run of one kind on its
+            // queue, in order, each waiting for the one before.
+            let mixed =
+                self.compute.is_some() && !on_compute && runs.iter().any(|r| r.made_as() == 2);
             let kinds = compute_before_cuts(runs, parts);
-            let joints = (one_execute() && ordered && kinds.len() == cuts.len())
-                .then(|| {
-                    kinds
-                        .iter()
-                        .map(|&compute| joint(self, &mut pooled, compute).map(Some))
-                        .collect::<Option<Vec<_>>>()
-                })
-                .flatten();
+            let joints =
+                (one_execute() && ordered && kinds.len() == cuts.len() && !on_compute && !mixed)
+                    .then(|| {
+                        kinds
+                            .iter()
+                            .map(|&compute| joint(self, &mut pooled, compute).map(Some))
+                            .collect::<Option<Vec<_>>>()
+                    })
+                    .flatten();
             // SAFETY: closed lists; the fence is ours.
             let signalled = unsafe {
                 image_fence::sending(*submitted);
-                match joints {
-                    Some(joints) => {
-                        EXECUTES[0].fetch_add(1, Ordering::Relaxed);
-                        EXECUTES[1].fetch_add(joints.len() as u64, Ordering::Relaxed);
-                        let lists = joined(std::mem::take(&mut lists), &cuts, joints);
-                        self.queue.ExecuteCommandLists(&lists);
-                    }
-                    None => {
-                        EXECUTES[0].fetch_add(cuts.len() as u64 + 1, Ordering::Relaxed);
-                        let mut from = 0;
-                        for to in cuts.into_iter().chain([lists.len()]) {
-                            self.queue.ExecuteCommandLists(&lists[from..to]);
-                            from = to;
+                if on_compute {
+                    let segments = segments_of(runs, parts, &cuts, lists.len());
+                    self.send_compute(std::mem::take(&mut lists), &segments, *submitted)
+                } else if mixed {
+                    self.wait_for_compute(runs);
+                    self.send_switching(std::mem::take(&mut lists), &cuts, *submitted)
+                } else {
+                    self.wait_for_compute(runs);
+                    match joints {
+                        Some(joints) => {
+                            EXECUTES[0].fetch_add(1, Ordering::Relaxed);
+                            EXECUTES[1].fetch_add(joints.len() as u64, Ordering::Relaxed);
+                            let lists = joined(std::mem::take(&mut lists), &cuts, joints);
+                            self.queue.ExecuteCommandLists(&lists);
+                        }
+                        None => {
+                            EXECUTES[0].fetch_add(cuts.len() as u64 + 1, Ordering::Relaxed);
+                            let mut from = 0;
+                            for to in cuts.into_iter().chain([lists.len()]) {
+                                self.queue.ExecuteCommandLists(&lists[from..to]);
+                                from = to;
+                            }
                         }
                     }
+                    self.queue.Signal(&self.fence, *submitted)
                 }
-                self.queue.Signal(&self.fence, *submitted)
             };
+            self.flight_sent(
+                *submitted,
+                on_compute || (mixed && self.switching_ends_on_compute()),
+            );
             #[cfg(feature = "diagnostics")]
             spans::sent();
             #[cfg(feature = "diagnostics")]
             crate::timeline::sent(sending, *submitted, stamp);
             self.card_sent();
-            preludes_sent(pooled, *submitted, unsafe {
-                self.fence.GetCompletedValue()
-            });
+            preludes_sent(pooled, *submitted, self.completed_through());
             stage.next("submit: noting what is in the air");
             if let Err(e) = signalled {
                 fail(format_args!(
@@ -4906,6 +5409,7 @@ impl Host {
             crate::copystat::submission_ends(lock);
             let sent = Sent {
                 number: this_submission,
+                compute: on_compute || (mixed && self.switching_ends_on_compute()),
                 card,
                 texture_back_ranges,
                 writes,
@@ -4916,16 +5420,34 @@ impl Host {
         submitting(2, runs.len());
         *submitted += 1;
         let sent_at = crate::clock::Instant::now();
+        let on_compute =
+            self.compute.is_some() && !runs.is_empty() && runs.iter().all(|r| r.made_as() == 2);
         // SAFETY: closed lists; the fence and event are ours.
         unsafe {
             image_fence::sending(*submitted);
-            self.queue.ExecuteCommandLists(&lists);
+            let mixed =
+                self.compute.is_some() && !on_compute && runs.iter().any(|r| r.made_as() == 2);
+            let signalled = if on_compute {
+                let segments = segments_of(runs, &[], &[], lists.len());
+                self.send_compute(std::mem::take(&mut lists), &segments, *submitted)
+            } else if mixed {
+                self.wait_for_compute(runs);
+                self.send_switching(std::mem::take(&mut lists), &[], *submitted)
+            } else {
+                self.wait_for_compute(runs);
+                self.queue.ExecuteCommandLists(&lists);
+                self.queue.Signal(&self.fence, *submitted)
+            };
+            let on_compute = on_compute || (mixed && self.switching_ends_on_compute());
+            self.flight_sent(*submitted, on_compute);
             EXECUTES[0].fetch_add(1, Ordering::Relaxed);
             self.card_sent();
-            let waited = self
-                .queue
-                .Signal(&self.fence, *submitted)
-                .and_then(|()| self.fence.SetEventOnCompletion(*submitted, self.event));
+            let fence = match (&self.compute, on_compute) {
+                (Some(side), true) => &side.fence,
+                _ => &self.fence,
+            };
+            let waited =
+                signalled.and_then(|()| fence.SetEventOnCompletion(*submitted, self.event));
             #[cfg(feature = "diagnostics")]
             crate::timeline::sent(sending, *submitted, stamp);
             match waited {
@@ -4941,9 +5463,7 @@ impl Host {
             }
         }
         let _ = &firsts;
-        preludes_sent(pooled, *submitted, unsafe {
-            self.fence.GetCompletedValue()
-        });
+        preludes_sent(pooled, *submitted, self.completed_through());
         placed_landed(this_submission);
         FINISHED.store(this_submission, Ordering::Release);
         if crate::framegen::direct() {
@@ -5333,8 +5853,10 @@ impl HostList {
     /// for).
     pub(crate) fn reset(&self) {
         self.arena_uses.store(false, Ordering::Release);
-        self.ran.store(RAN_AT_START, Ordering::Relaxed);
+        self.ran
+            .store(ran_at_start(self.made_as), Ordering::Relaxed);
         self.cpu_budget.store(0, Ordering::Relaxed);
+        self.after_value.store(false, Ordering::Relaxed);
         // What a list that was not closed still holds back goes with it.
         self.list.forget();
         *self.indirect_run() = None;
@@ -5550,6 +6072,14 @@ impl HostList {
         let Some(twin) = crate::resource::twin(resource) else {
             return false;
         };
+        // A list made for the compute queue cannot copy depth textures or
+        // draw their planes: what the twin holds is left where it is, and
+        // the title's compute lists go to the direct queue from here on
+        // ([`compute_fallback`]).
+        if self.made_as == 2 {
+            compute_fallback("a depth texture with a colour twin");
+            return true;
+        }
         let Some(depth) = crate::resource::host_copy(resource) else {
             return false;
         };

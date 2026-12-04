@@ -1661,6 +1661,11 @@ impl State {
         if late.is_empty() {
             return false;
         }
+        // (A list made for the compute queue draws nothing.)
+        if list.made_as() == 2 {
+            crate::host::compute_fallback("a depth plane's pass");
+            return false;
+        }
         static SAID: AtomicU64 = AtomicU64::new(0);
         if SAID.fetch_add(1, Ordering::Relaxed) < 8 {
             for (depth, _) in &late {

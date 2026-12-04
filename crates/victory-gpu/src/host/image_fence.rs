@@ -4,7 +4,6 @@ use std::sync::atomic::{
     Ordering::{AcqRel, Acquire, Relaxed, Release},
 };
 use std::sync::{LazyLock, Mutex};
-use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DIMENSION_BUFFER, ID3D12Resource};
 use windows::core::Interface;
 
@@ -21,7 +20,7 @@ pub(super) fn sending(value: u64) {
 }
 
 fn done(host: &super::Host) -> u64 {
-    let value = unsafe { host.fence.GetCompletedValue() };
+    let value = host.completed_through();
     if value == u64::MAX {
         super::fail(format_args!("device removed at image publication"));
     }
@@ -82,9 +81,8 @@ pub(crate) fn before(texture: &ID3D12Resource) {
         return;
     };
     let at = std::time::Instant::now();
-    if let Err(e) = unsafe { host.fence.SetEventOnCompletion(cut, HANDLE::default()) } {
-        super::fail(format_args!("could not wait for image publication: {e}"));
-    }
+    // (Every flight up to the cut, on whichever queue it went.)
+    host.wait_through(cut);
     if done(host) < cut {
         super::fail(format_args!("image publication fence incomplete"));
     }

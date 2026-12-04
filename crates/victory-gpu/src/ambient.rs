@@ -928,7 +928,7 @@ fn uav_barrier(list: &HostList) {
         // SAFETY: an open list.
         Some(p) => unsafe {
             let stages = list.since_wait() & crate::waits::SHADERS | crate::waits::COMPUTE;
-            crate::waits::record(p, &crate::waits::after(stages));
+            crate::waits::record(p, &crate::waits::after_on(stages, list.made_as()));
             list.waited(stages);
         },
         None => {

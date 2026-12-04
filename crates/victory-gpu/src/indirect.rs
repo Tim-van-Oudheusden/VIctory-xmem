@@ -42,6 +42,17 @@ use crate::host::{HostList, host, transition};
 pub(crate) mod batch;
 pub(crate) mod merge;
 
+/// Beside the stages of [`Around::Named`]: the list is made for the compute
+/// queue, whose barriers name compute only (`crate::waits::after_on`).
+pub(crate) const ON_COMPUTE: u8 = 0x80;
+
+/// The barrier before a clamp pass for [`Around::Named`]'s `stages`, if one.
+pub(crate) fn before_pass(stages: u8) -> Option<D3D12_GLOBAL_BARRIER> {
+    let wanted = stages & !ON_COMPUTE;
+    (wanted != 0)
+        .then(|| crate::waits::after_on(wanted, if stages & ON_COMPUTE != 0 { 2 } else { 0 }))
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum Around<'a> {
     States(D3D12_RESOURCE_STATES),
@@ -54,7 +65,11 @@ fn around<'a>(
     alone: bool,
 ) -> Around<'a> {
     match list.list.precise() {
-        Some(precise) => Around::Named(precise, if alone { crate::waits::COMPUTE } else { 0 }),
+        Some(precise) => Around::Named(
+            precise,
+            (if alone { crate::waits::COMPUTE } else { 0 })
+                | if list.made_as() == 2 { ON_COMPUTE } else { 0 },
+        ),
         None => Around::States(before()),
     }
 }
@@ -676,8 +691,8 @@ fn record_clamp(
                 transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
             ]),
             Around::Named(precise, stages) => {
-                if stages != 0 {
-                    crate::waits::record(precise, &crate::waits::after(stages));
+                if let Some(b) = before_pass(stages) {
+                    crate::waits::record(precise, &b);
                 }
             }
         }
@@ -705,7 +720,7 @@ fn record_clamp(
     }
     #[cfg(feature = "diagnostics")]
     crate::waits::count(match around {
-        Around::Named(_, 0) => crate::waits::Count::ClampsAsRecorded,
+        Around::Named(_, s) if s & !ON_COMPUTE == 0 => crate::waits::Count::ClampsAsRecorded,
         _ => crate::waits::Count::ClampsAfterWait,
     });
     true
@@ -773,7 +788,8 @@ pub(crate) fn renew_budget(list: &HostList, card: &ID3D12Resource, notes: &ID3D1
         l.SetComputeRootUnorderedAccessView(0, card.GetGPUVirtualAddress());
         l.SetComputeRootUnorderedAccessView(1, notes.GetGPUVirtualAddress());
         l.Dispatch(1, 1, 1);
-        crate::waits::record(precise, &crate::waits::after(crate::waits::COMPUTE));
+        let after = crate::waits::after_on(crate::waits::COMPUTE, list.made_as());
+        crate::waits::record(precise, &after);
     }
     RENEWALS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     true

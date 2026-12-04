@@ -1026,6 +1026,13 @@ fn jobs_of(this: This, lists: &[This]) -> Vec<Job> {
     }
     if first < lists.len() {
         for (waits, taken, order) in crate::list::detach_parts(&lists[first..]) {
+            // The part's lists wait for the other host queue on the card too
+            // (`crate::host::ComputeSide`).
+            if !waits.is_empty() {
+                order
+                    .iter()
+                    .for_each(|&i| taken[i].host().mark_after_value());
+            }
             jobs.extend(waits.into_iter().map(Job::Value));
             jobs.push(Job::Run(queue, taken, order));
         }

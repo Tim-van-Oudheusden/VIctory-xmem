@@ -280,24 +280,35 @@ impl HostList {
             self.waited(crate::waits::EVERY);
             return;
         };
-        let ran = self.since_wait();
+        // (A list made for the compute queue runs no draws.)
+        let ran = if self.made_as() == 2 {
+            self.since_wait() & !crate::waits::DRAWS
+        } else {
+            self.since_wait()
+        };
         NARROW[match ran & crate::waits::SHADERS {
             0 => 0,
             crate::waits::COMPUTE => 1,
             _ => 2,
         }]
         .fetch_add(1, Ordering::Relaxed);
+        // (Nor resolves.)
+        let (sync, resolve) = if self.made_as() == 2 {
+            (ran_sync(ran) & !D3D12_BARRIER_SYNC_RESOLVE.0, 0)
+        } else {
+            (ran_sync(ran), D3D12_BARRIER_ACCESS_RESOLVE_DEST.0)
+        };
         // SAFETY: the caller's.
         unsafe {
             global(
                 precise,
                 D3D12_GLOBAL_BARRIER {
-                    SyncBefore: D3D12_BARRIER_SYNC(ran_sync(ran)),
+                    SyncBefore: D3D12_BARRIER_SYNC(sync),
                     SyncAfter: D3D12_BARRIER_SYNC_COPY,
                     AccessBefore: D3D12_BARRIER_ACCESS(
                         D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0
                             | D3D12_BARRIER_ACCESS_COPY_DEST.0
-                            | D3D12_BARRIER_ACCESS_RESOLVE_DEST.0,
+                            | resolve,
                     ),
                     AccessAfter: D3D12_BARRIER_ACCESS(
                         D3D12_BARRIER_ACCESS_COPY_SOURCE.0 | D3D12_BARRIER_ACCESS_COPY_DEST.0,
@@ -334,10 +345,14 @@ impl HostList {
                             | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0
                             | D3D12_BARRIER_ACCESS_CONSTANT_BUFFER.0
                             | D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0
-                            | D3D12_BARRIER_ACCESS_VERTEX_BUFFER.0
-                            | D3D12_BARRIER_ACCESS_INDEX_BUFFER.0
                             | D3D12_BARRIER_ACCESS_COPY_SOURCE.0
-                            | D3D12_BARRIER_ACCESS_COPY_DEST.0,
+                            | D3D12_BARRIER_ACCESS_COPY_DEST.0
+                            | if self.made_as() == 2 {
+                                0
+                            } else {
+                                D3D12_BARRIER_ACCESS_VERTEX_BUFFER.0
+                                    | D3D12_BARRIER_ACCESS_INDEX_BUFFER.0
+                            },
                     ),
                 },
             );

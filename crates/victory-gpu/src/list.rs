@@ -967,6 +967,18 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
 #[cfg(windows)]
 pub(crate) fn ensure_state(list: &crate::host::HostList, resource: This, state: u32) {
     use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES as State;
+    // A list made for the compute queue: the states that queue has (a shader
+    // resource for any stage is one for compute there).
+    let state = if list.made_as() == 2 {
+        let legal = state & crate::host::COMPUTE_STATES;
+        if legal == 0 && state != 0 {
+            crate::host::compute_fallback("a state only a direct list has");
+            return;
+        }
+        legal
+    } else {
+        state
+    };
     if let Some((texture, before)) = list.transition(resource, state) {
         let state = crate::host::legal_state(texture, state);
         let barrier = crate::host::transition(texture, State(before as i32), State(state as i32));
@@ -2432,7 +2444,12 @@ pub(crate) fn groups_asked(this: This, count: u32, asked: crate::waits::Asked) {
                     state.group_synced(asked.stages(), asked.finals());
                     list.waited(asked.waits());
                 });
-                unsafe { crate::waits::record(precise, &crate::waits::after(asked.waits())) };
+                unsafe {
+                    crate::waits::record(
+                        precise,
+                        &crate::waits::after_on(asked.waits(), list.made_as()),
+                    )
+                };
             }
             None => {
                 with_state(this, |list, state| {

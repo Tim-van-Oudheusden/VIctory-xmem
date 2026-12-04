@@ -750,8 +750,8 @@ pub(super) fn record_sized(
                 transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
             ]),
             Around::Named(precise, stages) => {
-                if stages != 0 {
-                    crate::waits::record(precise, &crate::waits::after(stages));
+                if let Some(b) = super::before_pass(stages) {
+                    crate::waits::record(precise, &b);
                 }
             }
         }
@@ -794,7 +794,7 @@ pub(super) fn record_sized(
     }
     #[cfg(feature = "diagnostics")]
     crate::waits::count(match around {
-        Around::Named(_, 0) => crate::waits::Count::ClampsAsRecorded,
+        Around::Named(_, s) if s & !super::ON_COMPUTE == 0 => crate::waits::Count::ClampsAsRecorded,
         _ => crate::waits::Count::ClampsAfterWait,
     });
 }

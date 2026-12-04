@@ -210,6 +210,38 @@ pub(crate) fn precise() -> bool {
     })
 }
 
+/// [`after`] for a list of `kind` as made (2: for the compute queue): there
+/// only what that queue has, compute shading and copies after the barrier,
+/// no vertex or index buffers.
+#[cfg(windows)]
+pub(crate) fn after_on(stages: u8, made_as: u8) -> D3D12_GLOBAL_BARRIER {
+    let mut b = after(stages);
+    if made_as == 2 {
+        b.SyncBefore = D3D12_BARRIER_SYNC(
+            b.SyncBefore.0
+                & !(D3D12_BARRIER_SYNC_VERTEX_SHADING.0 | D3D12_BARRIER_SYNC_PIXEL_SHADING.0),
+        );
+        if b.SyncBefore.0 == 0 {
+            b.SyncBefore = D3D12_BARRIER_SYNC_COMPUTE_SHADING;
+        }
+        // No resolves there, and "all shading" is compute shading.
+        b.SyncBefore = D3D12_BARRIER_SYNC(b.SyncBefore.0 & !D3D12_BARRIER_SYNC_RESOLVE.0);
+        if b.SyncAfter.0 & D3D12_BARRIER_SYNC_ALL_SHADING.0 != 0 {
+            b.SyncAfter = D3D12_BARRIER_SYNC(
+                b.SyncAfter.0 & !D3D12_BARRIER_SYNC_ALL_SHADING.0
+                    | D3D12_BARRIER_SYNC_COMPUTE_SHADING.0,
+            );
+        }
+        b.AccessBefore =
+            D3D12_BARRIER_ACCESS(b.AccessBefore.0 & !D3D12_BARRIER_ACCESS_RESOLVE_DEST.0);
+        b.AccessAfter = D3D12_BARRIER_ACCESS(
+            b.AccessAfter.0
+                & !(D3D12_BARRIER_ACCESS_VERTEX_BUFFER.0 | D3D12_BARRIER_ACCESS_INDEX_BUFFER.0),
+        );
+    }
+    b
+}
+
 #[cfg(windows)]
 pub(crate) fn after(stages: u8) -> D3D12_GLOBAL_BARRIER {
     let mut before = 0;
