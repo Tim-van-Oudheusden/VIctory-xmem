@@ -647,9 +647,29 @@ fn card_clock_watch(clock: &'static CardClock) {
     }
 }
 
-/// For the frame-rate line: [`CARD_CLOCK_US`] per frame, `ms` being the
-/// frame's time.
-fn card_clock_line(frames: f64, ms: f64) {
+/// Frame lengths of a second for the frame-rate line: the longest (us) and
+/// how many took 45, 60, 80 and 100 ms and more. A second's mean hides them:
+/// a frame of 80 ms among thirty moves it by 1.5 ms.
+#[derive(Clone, Copy, Default)]
+struct FrameLengths {
+    longest_us: u64,
+    over: [u32; 4],
+}
+
+impl FrameLengths {
+    const OVER_MS: [u64; 4] = [45, 60, 80, 100];
+
+    fn count(&mut self, us: u64) {
+        self.longest_us = self.longest_us.max(us);
+        for (n, ms) in self.over.iter_mut().zip(Self::OVER_MS) {
+            *n += u32::from(us >= ms * 1000);
+        }
+    }
+}
+
+/// For the frame-rate line: the second's frames and their lengths, and
+/// [`CARD_CLOCK_US`] per frame, `ms` being the frame's time.
+fn card_clock_line(frames: f64, ms: f64, lengths: FrameLengths) {
     let [idle, behind, stood] =
         [0, 1, 2].map(|i| CARD_CLOCK_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
     tracing::info!(
@@ -662,6 +682,13 @@ fn card_clock_line(frames: f64, ms: f64) {
         }),
         idle_behind_us_ms = crate::two(behind),
         stood_ms = crate::two(stood),
+        frames,
+        frame_ms = crate::two(ms),
+        longest_ms = crate::two(lengths.longest_us as f64 / 1000.0),
+        over45 = lengths.over[0],
+        over60 = lengths.over[1],
+        over80 = lengths.over[2],
+        over100 = lengths.over[3],
         "clock"
     );
 }
@@ -7745,6 +7772,10 @@ struct Meter {
     five_frames: u64,
     drawn: u64,
     logged: crate::clock::Instant,
+    /// When the frame before was counted, and the lengths of the frames
+    /// since the last frame-rate line.
+    last_frame: crate::clock::Instant,
+    lengths: FrameLengths,
     /// The caption the window had, once read.
     caption: Option<Vec<u16>>,
 }
@@ -7759,6 +7790,8 @@ impl Meter {
             five_frames: 0,
             drawn: crate::draw::drawn(),
             logged: now,
+            last_frame: now,
+            lengths: FrameLengths::default(),
             caption: None,
         }
     }
@@ -7791,6 +7824,10 @@ impl Meter {
         crate::copystat::presented();
         self.frames += 1;
         self.five_frames += 1;
+        let now = crate::clock::Instant::now();
+        self.lengths
+            .count(now.duration_since(self.last_frame).as_micros() as u64);
+        self.last_frame = now;
         let elapsed = self.since.elapsed();
         if elapsed < std::time::Duration::from_secs(1) {
             return;
@@ -7801,6 +7838,7 @@ impl Meter {
         let ms = elapsed.as_secs_f64() * 1000.0 / frames;
         let draws = (drawn - self.drawn) as f64 / frames;
         (self.since, self.frames, self.drawn) = (crate::clock::Instant::now(), 0, drawn);
+        let lengths = std::mem::take(&mut self.lengths);
         // The lines (every second, and more every 5 s: sorting, system
         // calls, some forty lines written) are made by a thread of ours
         // ([`meter_lines`]), not by the presenting thread, the lane: about
@@ -7845,7 +7883,7 @@ impl Meter {
             late_line(frames);
             command_memory_line();
             crate::queue::behind_line(frames);
-            card_clock_line(frames, ms);
+            card_clock_line(frames, ms, lengths);
             crate::framegen::direct_line(frames * ms / 1000.0);
             rec::line(frames);
             crate::indirect::merge::line(frames);
