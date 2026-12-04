@@ -3357,3 +3357,55 @@ After `./run.sh shaders` and `warm`, with `run.conf` as it is, beside `play-2026
 | ExecuteCommandLists calls per frame | down by the flights that changed host copies in the card's memory (card copies sent in a flight's call) |
 | records line, slot hints written | about the records told in a round; frame time of view-heavy passes down [inference] |
 | the picture | the same. Wrong and right with a switch at 0: that switch's step, or `VICTORY_COMPUTE_QUEUE=verify` for the queue's order |
+
+### Built and run on this PC (2026-12-04)
+
+The branch built for Windows with no warning; the suites failed their known sets only (`victory-gpu` 350
+passed, 6 failed; `victory-hle` 166 and 5; `victory-shader` 397 and 1, the multiply-add test); the card test
+passed. `shaders`: 25,694 in 64 s; `warm`: 99,326 made in 595 s, none bad.
+
+### The first run (`play-20261204-131659`): the game stood still as the world loaded
+
+- Frames stopped at frame 2,632 (12:17:44 UTC), as the world loaded; our hang watch wrote every thread's
+  stack at 10 and 20 s, and 30 s later the title stopped itself (`+0x23cf683`, a write to 0; its crash
+  report: loading, `Unsignaled CrossQueueBarrier`).
+- The stacks (symbolised against the build): list threads 6 and 7 in `image_fence::before`, called from
+  `make_descriptor` in a bind, waiting in `Host::wait_through`; `victory-submit` in `drop(heaps_synced)` of
+  `Host::submit`, waiting for the round of the heaps' records that those list threads hold up.
+- `wait_through` is stage 2's (the only change of `image_fence.rs` on the branch): where no flight up to the
+  cut is in `in_air` it waits on the direct queue's fence for the cut, which a flight on the compute queue
+  never brings there [inference: read, not traced]. The same crash address in six runs of 2026-11-30 and
+  12-01 was the title's own stop after hangs of other builds.
+- Run again with `VICTORY_COMPUTE_QUEUE=0`: no hang. Stage 2 needs that fixed before it can be judged.
+
+### The run with `VICTORY_COMPUTE_QUEUE=0` (`play-20261204-132133`, go 12:23:27 UTC)
+
+29.3 fps, 34.7 ms a frame at 9,860 draws, the card 97.5 % busy. Beside `play-20261204-002052` (`main`), walk
+/ drive, halves of the run:
+
+| Figure | `-002052` | This run | Expected |
+|---|---|---|---|
+| frame time at 9,500 draws (1.2 ms for 1,000) | 31.2 / 35.4 ms | 31.3 / 37.2 ms | down: not so, the drive 1.8 ms up |
+| every second: 95th; 99th; the worst | 39.5; 41.3; 41.9 ms | 42.9; 48.4; 51.9 ms | |
+| full waits of ours a frame | 87.9 / 102.0 | 19.4 / 18.6 | most of them gone: so |
+| placed-copy waits, named copies only / compute / draws | | 26.1 / 3.0 / 9.0 | narrow waits in their place: so |
+| clamp budgets renewed in the first pass | | 55.3 a frame, none by a pass of their own | so |
+| records clamped on the CPU | | 0.0 | of the order of the title's single records: not so, none |
+| ExecuteCommandLists calls a frame | 18.5 / 18.2 | 17.6 / 17.5 | down: a little |
+| the submitting thread's wait for the heaps' records (`port_journal`) | 1.30 / 1.20 ms | 18.6 / 18.6 ms | not named |
+| preparing a frame | 4.9 / 6.5 ms | 21.8 / 24.2 ms | |
+| the thread standing for the card (`stood_ms`); waiting for the card (`gpu_wait_ms`) | 15.3 / 14.6; 15.1 / 13.9 ms | 4.3 / 4.9; 4.3 / 4.9 ms | |
+| the card idle a frame; of it behind our thread | 0.13 / 0.91; 0.11 / 0.64 ms | 0.37 / 1.53; 0.37 / 1.29 ms | |
+| slot hints written in the heap's copy | | 32,756 / 29,311 a frame | about the records told: so (206,301 / 216,892 told) |
+
+- The host's own waits narrowed as built: full waits a fifth of what they were.
+- The frame did not get faster: the card is as busy as before (97.5 %), and the submitting thread, which
+  stood for the card 15 ms a frame, now waits 18.6 ms a frame for the round of the heaps' records, where it
+  waited 1.2 to 1.3. The round is the one that writes the slot hints (stage 3, C1: 30,000 a frame). The card
+  idles a little more behind our thread (1.29 ms on the drive where 0.64), and the drive is 1.8 ms slower
+  at the same draws, its worst seconds 10 ms worse [inference for the cause: the round's time is not split
+  in the line; `VICTORY_SLOT_HINT=0` for one run says it].
+- What did not move: ExecuteCommandLists calls (18 a frame); the card's share.
+- No copy of a second and more; no hang.
+- Next, in order: `VICTORY_SLOT_HINT=0` for one run (does the records' wait go back to 1.3 ms, and the
+  frame with it); stage 2's `wait_through` when no flight up to the cut is in the air yet.
