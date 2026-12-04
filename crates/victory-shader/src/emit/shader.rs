@@ -124,8 +124,29 @@ pub const RECORD_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 pub const RECORD_SLOTS: u32 = (1 << 20) - 1;
 pub const RECORDS_ENTRIES: u32 = 1 << 20;
 pub const RECORDS_SHAPES: u32 = 1 << 22;
-pub const RECORDS_REVISION: u32 = 9;
+pub const RECORDS_REVISION: u32 = 10;
 pub const RECORD_TWINS: u32 = 1 << 21;
+/// The last word of a record's second half (its bytes 16 to 31) where the
+/// host wrote there, in its copy of the title's view heap on the card, the
+/// slot the record's view has: the slot, the record's two key words, this
+/// word ([`slot_hint`]). Title memory never holds it: the host writes it
+/// only in its own copy, and in the same round as the record's first half.
+pub const RECORD_HINT_TAG: u32 = u32::from_le_bytes(*b"vSLT");
+
+/// Whether a shader takes a view's slot from the hint in its record's second
+/// half when its key words match, and runs the two probes of the table of
+/// the views' slots only when not ([`RECORD_HINT_TAG`]). On unless
+/// `VICTORY_SLOT_HINT=0`.
+pub fn slot_hint() -> bool {
+    crate::envs::var_os("VICTORY_SLOT_HINT").is_none_or(|v| v != "0")
+}
+
+/// Whether a shader takes the view of a chunk of title memory once per
+/// block for one address, where it took it at every access. On unless
+/// `VICTORY_BLOCK_HANDLES=0`.
+pub fn block_handles() -> bool {
+    crate::envs::var_os("VICTORY_BLOCK_HANDLES").is_none_or(|v| v != "0")
+}
 pub const RECORD_PLACES: u32 = 1 << 22;
 /// The row of the records' table after its entries and shapes: where the
 /// host keeps a copy of the title's view heap on the card ([`records_copy`]).
@@ -667,6 +688,10 @@ impl Shader {
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
         self.m.finish_shortcuts();
+        #[cfg(test)]
+        if let Err(e) = self.m.check_ssa() {
+            panic!("the translated code is not in SSA form: {e}");
+        }
         // The clean-up, before anything is declared about the code: a
         // feature whose last use it removed must not be declared (the
         // validator compares the flags with what the code uses).

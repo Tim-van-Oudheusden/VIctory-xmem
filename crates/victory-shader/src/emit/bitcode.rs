@@ -223,7 +223,10 @@ pub(crate) struct Module {
     func_ids: HashMap<String, u32>,
     insts: Vec<Inst>,
     blocks: Vec<Block>,
-    shortcuts: Vec<(usize, usize, usize, V)>,
+    /// Straight code made a branch at the end ([`Module::shortcut`]):
+    /// block, the slow part's first and end places in it, the condition that
+    /// skips it, and how many selects follow it.
+    shortcuts: Vec<(usize, usize, usize, V, usize)>,
     mds: Vec<MdDef>,
     named: Vec<(String, Vec<Md>)>,
     /// See [`Tag`]: by instruction.
@@ -402,8 +405,36 @@ impl Module {
         self.blocks.len() - 1
     }
 
+    /// How many instructions `block` holds so far: a place in it for
+    /// [`Module::shortcut`].
+    pub(crate) fn body_len(&self, block: usize) -> usize {
+        self.blocks[block].body.len()
+    }
+
+    /// Makes the instructions at places `start..end` of `block` run only
+    /// when `cond` is false: at the end ([`Module::finish_shortcuts`]) they
+    /// move to a block of their own that `block` branches to around them.
+    /// The `selects` instructions right after them must be selects on
+    /// `cond`, of a value from before `start` and one of theirs; they become
+    /// phis. Nothing else may use what the slow part makes, and nothing made
+    /// in the block between `start` and `end` may be used after the selects
+    /// but through them.
+    pub(crate) fn shortcut(
+        &mut self,
+        block: usize,
+        start: usize,
+        end: usize,
+        cond: V,
+        selects: usize,
+    ) {
+        debug_assert!(start <= end && end + selects <= self.blocks[block].body.len());
+        self.shortcuts.push((block, start, end, cond, selects));
+    }
+
     pub(crate) fn finish_shortcuts(&mut self) {
-        for (head, start, end, cond) in std::mem::take(&mut self.shortcuts).into_iter().rev() {
+        for (head, start, end, cond, selects) in
+            std::mem::take(&mut self.shortcuts).into_iter().rev()
+        {
             let (slow, join) = (self.new_block(), self.new_block());
             let old = self.blocks[head].term;
             for &succ in successors(old).iter() {
@@ -418,7 +449,7 @@ impl Module {
                 }
             }
             let mut rest = self.blocks[head].body.split_off(end);
-            self.blocks[join].body = rest.split_off(4);
+            self.blocks[join].body = rest.split_off(selects);
             for &id in &rest {
                 let Op::Select(_, fast, cold) = self.insts[id as usize].op else {
                     unreachable!()

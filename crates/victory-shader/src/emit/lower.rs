@@ -613,7 +613,15 @@ struct Lower<'a> {
     records_copy: Option<[V; 4]>,
     record_slots: HashMap<(usize, V), V>,
     record_loads: HashMap<(usize, V), [V; 4]>,
+    /// Where a record is read (in title memory or the host's copy), by block
+    /// and locator.
+    record_ats: HashMap<(usize, V), V>,
+    /// A record's second half: the slot hint ([`super::shader::slot_hint`]).
+    record_hints: HashMap<(usize, V), [V; 4]>,
     record_ranges: HashMap<(usize, V), [V; 4]>,
+    /// Views of chunks of title memory by block, address, length and kind
+    /// ([`super::shader::block_handles`]).
+    address_handles: HashMap<(usize, V, V, Option<V>, bool, u32), V>,
     root_views: HashMap<(usize, u8, bool), V>,
     /// Element strides read from the host's table by heap slot
     /// ([`super::shader::SLOT_STRIDES`]), by block and descriptor load.
@@ -2661,7 +2669,10 @@ impl<'a> Lower<'a> {
             records_copy: None,
             record_slots: HashMap::new(),
             record_loads: HashMap::new(),
+            record_ats: HashMap::new(),
+            record_hints: HashMap::new(),
             record_ranges: HashMap::new(),
+            address_handles: HashMap::new(),
             root_views: HashMap::new(),
             strides: HashMap::new(),
             edges: HashMap::new(),
@@ -12058,13 +12069,42 @@ impl<'a> Lower<'a> {
             return words;
         }
         let h = self.records_handle();
+        let at = self.record_at(locator);
+        let words = self.raw_words(h, at);
+        self.record_loads.insert(key, words);
+        words
+    }
+
+    /// Where the record at `locator` is read ([`Self::records_copied`]).
+    fn record_at(&mut self, locator: V) -> V {
+        let key = (self.cur, locator);
+        if let Some(&at) = self.record_ats.get(&key) {
+            return at;
+        }
         let at = if super::shader::records_copy() {
             self.records_copied(locator)
         } else {
             locator
         };
+        self.record_ats.insert(key, at);
+        at
+    }
+
+    /// The second half of the record at `locator` (its bytes 16 to 31):
+    /// where the host wrote it, the slot of the record's view, the record's
+    /// two key words and [`super::shader::RECORD_HINT_TAG`]. Read beside the
+    /// first half, from the same line.
+    fn record_hint(&mut self, locator: V) -> [V; 4] {
+        let key = (self.cur, locator);
+        if let Some(&words) = self.record_hints.get(&key) {
+            return words;
+        }
+        let h = self.records_handle();
+        let at = self.record_at(locator);
+        let sixteen = self.s.m.i32(16);
+        let at = self.s.m.bin(self.cur, Bin::Add, at, sixteen);
         let words = self.raw_words(h, at);
-        self.record_loads.insert(key, words);
+        self.record_hints.insert(key, words);
         words
     }
 
@@ -12197,8 +12237,21 @@ impl<'a> Lower<'a> {
         }
         let [tag, first, second, _] = self.record_load(locator);
         let places = self.records_places_handle();
+        // The hint in the record's second half, taken when it names this
+        // record's key: the probes below run only where it does not (a branch
+        // around them, `Module::shortcut`).
+        let hint = super::shader::slot_hint().then(|| self.record_hint(locator));
         let c = self.cur;
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+        let fast = hint.map(|[hinted, hint_first, hint_second, hint_tag]| {
+            let ours = k(self, super::shader::RECORD_HINT_TAG);
+            let ours = self.s.m.cmp(c, pred::EQ, hint_tag, ours);
+            let same_first = self.s.m.cmp(c, pred::EQ, hint_first, first);
+            let same_second = self.s.m.cmp(c, pred::EQ, hint_second, second);
+            let same = self.s.m.bin(c, Bin::And, same_first, same_second);
+            let hit = self.s.m.bin(c, Bin::And, ours, same);
+            (self.s.m.body_len(c), hit, hinted)
+        });
         let [ma, mb, mc, md, me, mf] = RECORD_PLACE_MIX.map(|v| k(self, v));
         let (k15, k16, k4, shift, zero) = (
             k(self, 15),
@@ -12231,6 +12284,11 @@ impl<'a> Lower<'a> {
             let same = self.s.m.cmp(c, pred::EQ, held_second, second);
             let found = self.s.m.select(c, same, found, zero);
             slot = self.s.m.bin(c, Bin::Or, slot, found);
+        }
+        if let Some((start, hit, hinted)) = fast {
+            let end = self.s.m.body_len(c);
+            slot = self.s.m.select(c, hit, hinted, slot);
+            self.s.m.shortcut(c, start, end, hit, 1);
         }
         let slots = k(self, RECORD_SLOTS);
         let slot = self.s.m.bin(c, Bin::And, slot, slots);
@@ -12267,8 +12325,18 @@ impl<'a> Lower<'a> {
     }
 
     fn address_handle(&mut self, lo: V, hi: V, len: Option<V>, nonuniform: bool, access: u32) -> V {
+        // One view per block for one address (the same record read again, a
+        // root view): the chunk and its handle are worked out once.
+        let key = (self.cur, lo, hi, len, nonuniform, access);
+        let cached = super::shader::block_handles();
+        if cached && let Some(&h) = self.address_handles.get(&key) {
+            return h;
+        }
         let (h, base) = self.address_view(lo, hi, nonuniform, access);
         self.based.insert(h, (base, len));
+        if cached {
+            self.address_handles.insert(key, h);
+        }
         h
     }
 

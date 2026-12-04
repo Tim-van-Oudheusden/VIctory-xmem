@@ -276,6 +276,92 @@ impl Module {
         seen
     }
 
+    /// In tests, after the code is whole: every value an instruction reads
+    /// is made before it in its block or in a block that dominates its
+    /// block; a phi's, by the end of the block it comes from; a branch's
+    /// condition, in its block or one that dominates it. Blocks the entry
+    /// does not reach are not looked at.
+    #[cfg(test)]
+    pub(crate) fn check_ssa(&self) -> Result<(), String> {
+        let n = self.blocks.len();
+        if n == 0 {
+            return Ok(());
+        }
+        let tree = self.dominator_tree();
+        let mut parent = vec![usize::MAX; n];
+        for (b, children) in tree.children.iter().enumerate() {
+            for &c in children {
+                parent[c] = b;
+            }
+        }
+        let reached = self.reached();
+        let dominates = |a: usize, mut b: usize| loop {
+            if a == b {
+                return true;
+            }
+            if b == 0 || parent[b] == usize::MAX {
+                return false;
+            }
+            b = parent[b];
+        };
+        // Where each instruction is made: block and place (-1: a phi).
+        let mut at: HashMap<u32, (usize, isize)> = HashMap::new();
+        for (b, block) in self.blocks.iter().enumerate() {
+            for &i in &block.phis {
+                if at.insert(i, (b, -1)).is_some() {
+                    return Err(format!("instruction {i} in two places"));
+                }
+            }
+            for (k, &i) in block.body.iter().enumerate() {
+                if at.insert(i, (b, k as isize)).is_some() {
+                    return Err(format!("instruction {i} in two places"));
+                }
+            }
+        }
+        let made_by = |v: V, b: usize, k: isize| -> Result<(), String> {
+            let V::Inst(j) = v else { return Ok(()) };
+            let Some(&(db, dk)) = at.get(&j) else {
+                return Err(format!(
+                    "instruction {j}, read in block {b}, is in no block"
+                ));
+            };
+            if (db == b && dk < k) || (db != b && dominates(db, b)) {
+                Ok(())
+            } else {
+                Err(format!(
+                    "instruction {j} (block {db}, place {dk}) read in block {b} at {k}, which it does not dominate"
+                ))
+            }
+        };
+        for (b, block) in self.blocks.iter().enumerate() {
+            if !reached[b] {
+                continue;
+            }
+            for &i in &block.phis {
+                if let Op::Phi(incoming) = &self.insts[i as usize].op {
+                    for &(v, from) in incoming {
+                        if reached.get(from) == Some(&true) {
+                            made_by(v, from, isize::MAX)?;
+                        }
+                    }
+                }
+            }
+            for (k, &i) in block.body.iter().enumerate() {
+                let mut res = Ok(());
+                super::for_each_operand(&self.insts[i as usize].op, |v| {
+                    if res.is_ok() {
+                        res = made_by(v, b, k as isize);
+                    }
+                });
+                res?;
+            }
+            if let Some(Term::CondBr(c, _, _)) = block.term {
+                made_by(c, b, isize::MAX)?;
+            }
+        }
+        Ok(())
+    }
+
     fn dominator_tree(&self) -> Tree {
         let n = self.blocks.len();
         let succs = |b: usize| successors(self.blocks[b].term);

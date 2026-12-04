@@ -74,6 +74,7 @@ pub(crate) const UNPLANNED: usize = 17;
 pub(crate) const APART: usize = 20;
 const UNMADE: usize = 21;
 const UNPLACED: usize = 22;
+const HINTED: usize = 18;
 
 pub(crate) fn count(what: usize, n: u64) {
     STATS[what].fetch_add(n, Relaxed);
@@ -784,11 +785,14 @@ pub(crate) fn told(heap: &Heap, index: u32, handle: u64) {
     }
 }
 
-fn told_at(c: &Canon, cell: &AtomicU32, handle: u64) {
+/// Looks at the record at `handle` again: the slot its view has, held by
+/// `cell` (the record's place in its heap) while the record names it. What
+/// it read and that slot (0: none).
+fn told_at(c: &Canon, cell: &AtomicU32, handle: u64) -> ([u32; 4], u32) {
     let words = read(handle);
     let viewed = viewed(&words);
     if !viewed && cell.load(Relaxed) == 0 {
-        return;
+        return (words, 0);
     }
     let mut slot = 0;
     if viewed {
@@ -796,7 +800,7 @@ fn told_at(c: &Canon, cell: &AtomicU32, handle: u64) {
         slot = resolve(c, &words);
         if slot == cell.load(Relaxed) {
             c.touch(slot);
-            return;
+            return (words, slot);
         }
         let mut tries = 0;
         while slot != 0 && !c.hold(slot, key) {
@@ -816,6 +820,33 @@ fn told_at(c: &Canon, cell: &AtomicU32, handle: u64) {
     {
         STATS[STOOD].fetch_add(1, Relaxed);
     }
+    (words, slot)
+}
+
+/// Writes the slot hint of a record into the host's copy of its heap, at
+/// `to` (the record's bytes 16 to 31 there): the slot `told_at` left in the
+/// record's cell, which holds it, and the record's key words, which a shader
+/// checks against the record's first half before it takes the slot
+/// (`record_slot` in `victory_shader::emit::lower`, `VICTORY_SLOT_HINT`).
+/// The slot stays the key's while the cell holds it, and a slot let go is
+/// given to another key only after `REST` rounds unnamed: longer than a list
+/// that read the copy before this round is in the air. A record the title
+/// wrote between the copy of its first half and this read has another key
+/// here, and the shader runs its probes.
+fn hint(to: usize, words: &[u32; 4], slot: u32) {
+    let hint = if slot != 0 && viewed(words) {
+        [
+            slot,
+            words[1],
+            words[2],
+            victory_shader::emit::RECORD_HINT_TAG,
+        ]
+    } else {
+        [0; 4]
+    };
+    // SAFETY: the second half of a record of our copy of the heap.
+    unsafe { (to as *mut [u32; 4]).write_volatile(hint) };
+    STATS[HINTED].fetch_add(u64::from(slot != 0), Relaxed);
 }
 
 pub(crate) fn forgotten(i: u32, generation: u32) {
@@ -870,7 +901,10 @@ pub(crate) fn round(required: bool) {
                 }
                 for index in first..end {
                     if let Some(cell) = cells.get(index as usize) {
-                        told_at(c, cell, start + u64::from(index) * 32);
+                        let (words, slot) = told_at(c, cell, start + u64::from(index) * 32);
+                        if let Some(at) = copy {
+                            hint(at + index as usize * 32 + 16, &words, slot);
+                        }
                     }
                 }
             }
@@ -1083,7 +1117,7 @@ pub(crate) fn line(frames: f64) {
         c.free.lock().unwrap_or_else(|e| e.into_inner()).len(),
     );
     tracing::info!(
-        "records per frame: {:.0} title slots told, {:.0} changed what they name, {:.1} named a view slot given away; {:.1} view slots made, {:.1} put to rest, {:.1} freed ({held} taken so far, {free} free again), {:.1} stood in for by what their slot showed; {:.0} tables looked at by draws, {:.0} of their views brought up to date ({:.0} not made yet, {:.0} written by the shader, {:.0} after the list changed, {:.0} first in the list); outside the card's reach: {:.0} copied for a draw ({:.1} KB), {:.0} left; {:.2} buffer views by number made on a copy apart from title memory; {:.0} tables' bases given outside the tables looked at; {:.1} views by number not made for want of their memory",
+        "records per frame: {:.0} title slots told, {:.0} changed what they name, {:.1} named a view slot given away; {:.1} view slots made, {:.1} put to rest, {:.1} freed ({held} taken so far, {free} free again), {:.1} stood in for by what their slot showed; {:.0} tables looked at by draws, {:.0} of their views brought up to date ({:.0} not made yet, {:.0} written by the shader, {:.0} after the list changed, {:.0} first in the list); outside the card's reach: {:.0} copied for a draw ({:.1} KB), {:.0} left; {:.2} buffer views by number made on a copy apart from title memory; {:.0} tables' bases given outside the tables looked at; {:.1} views by number not made for want of their memory; {:.0} slot hints written in the heap's copy",
         s[TOLD],
         s[MOVED],
         s[STALE],
@@ -1102,6 +1136,7 @@ pub(crate) fn line(frames: f64) {
         s[LEFT],
         s[APART],
         s[UNPLANNED],
-        s[UNMADE]
+        s[UNMADE],
+        s[HINTED]
     );
 }
