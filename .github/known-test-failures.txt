@@ -1,0 +1,11 @@
+# Test failures that are known and accepted in CI (AGENTS.md, "Test").
+# One per line: <test binary> <test path>. The binary is the name cargo gives
+# it without the hash (`victory_gpu` for the library's unit tests, `replay`
+# for crates/victory-gpu/tests/replay.rs).
+#
+# CI runs the suites natively on a GitHub-hosted Windows runner, without a
+# card (D3D12 on the software adapter, WARP), not under Wine on the RX 7900
+# XT. The set can therefore differ from the one in AGENTS.md; each line says
+# which it is. A pull request is fine when its failing set is exactly these.
+# Skipped outright (by the workflow, not listed here):
+#   descriptor::tests::views_die_with_their_resource, which ends the whole run.
