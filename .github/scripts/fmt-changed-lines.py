@@ -14,24 +14,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-
-def changed_lines(base: str) -> dict[str, list[tuple[int, int]]]:
-    """Per .rs file, the line ranges (inclusive, in the new file) the diff touches."""
-    out = subprocess.run(
-        ["git", "diff", "-U0", "--diff-filter=AMR", base, "HEAD", "--", "*.rs"],
-        check=True, capture_output=True, text=True,
-    ).stdout
-    ranges: dict[str, list[tuple[int, int]]] = {}
-    path = None
-    for line in out.splitlines():
-        if line.startswith("+++ "):
-            path = line[6:] if line.startswith("+++ b/") else None
-        elif line.startswith("@@") and path:
-            m = re.match(r"@@ -\S+ \+(\d+)(?:,(\d+))? @@", line)
-            start, count = int(m.group(1)), int(m.group(2) or 1)
-            # A pure deletion (count 0) still marks the line it happened at.
-            ranges.setdefault(path, []).append((start, start + max(count, 1) - 1))
-    return ranges
+from changed_lines import changed_lines, touches
 
 
 def fmt_hunks(text: str, root: Path) -> list[tuple[str, int, int, list[str]]]:
@@ -68,10 +51,7 @@ def main() -> int:
                                capture_output=True, text=True).stdout.strip()).resolve()
     changed = changed_lines(base)
     hunks = fmt_hunks(Path(fmt_out).read_text(errors="replace"), root)
-    bad = [
-        h for h in hunks
-        if any(a <= h[2] and h[1] <= b for a, b in changed.get(h[0], []))
-    ]
+    bad = [h for h in hunks if touches(changed, h[0], h[1], h[2])]
     left = len(hunks) - len(bad)
     for path, first, last, diff in bad:
         print(f"::error file={path},line={first},endLine={max(first, last)}::"
