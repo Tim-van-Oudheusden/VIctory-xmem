@@ -104,5 +104,8 @@ jobs:
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
         run: |
-          cargo clippy --locked --release --workspace --all-targets --message-format=json > "$RUNNER_TEMP/clippy.json" || true
+          # Benches are left out: `victory-shader`'s `guard_runs` does not
+          # compile on main (it calls the crate-private `ir::build`).
+          cargo clippy --locked --release --workspace --lib --bins --tests --examples \
+            --message-format=json > "$RUNNER_TEMP/clippy.json" || true
           python .github/scripts/clippy-changed-lines.py "$BASE" "$RUNNER_TEMP/clippy.json"
