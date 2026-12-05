@@ -72,6 +72,9 @@ jobs:
             --test-threads=1 --skip descriptor::tests::views_die_with_their_resource > test.log 2>&1
           echo "cargo test exited with $?"
           grep -E '^\s+Running |^test result: ' test.log
+          echo "::group::Why the failing tests failed"
+          sed -n '/^failures:$/,/^test result: /p' test.log
+          echo "::endgroup::"
           python .github/scripts/test-results.py .github/known-test-failures.txt test.log
       - name: Keep the test log
         if: always()
