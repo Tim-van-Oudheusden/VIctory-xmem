@@ -28,7 +28,7 @@ def unread(path: str) -> dict[str, str]:
 
 
 def ran(path: str) -> bool:
-    return "test switches::documented_switches_are_read ..." in Path(path).read_text(errors="replace")
+    return re.search(r"^running 1 test", Path(path).read_text(errors="replace"), re.M) is not None
 
 
 def main() -> int:
