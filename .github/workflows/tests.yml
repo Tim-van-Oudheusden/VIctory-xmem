@@ -52,7 +52,10 @@ jobs:
           curl -fsSL --retry 3 -o "$RUNNER_TEMP/dxc.zip" "$url"
           echo "$sum  $RUNNER_TEMP/dxc.zip" | sha256sum -c -
           mkdir -p deps/dxc
-          unzip -q -o -j "$RUNNER_TEMP/dxc.zip" 'bin?x64?dxcompiler.dll' 'bin?x64?dxil.dll' -d deps/dxc
+          # The zip uses backslashes as separators: unzip warns and exits 1
+          # with the files written (setup.sh accepts it the same way).
+          unzip -q -o -j "$RUNNER_TEMP/dxc.zip" 'bin?x64?dxcompiler.dll' 'bin?x64?dxil.dll' -d deps/dxc ||
+            [ -f deps/dxc/dxil.dll ] && [ -f deps/dxc/dxcompiler.dll ]
           dir=$(cygpath -w "$PWD/deps/dxc")
           echo "VICTORY_DXCOMPILER=$dir" >> "$GITHUB_ENV"
           echo "VICTORY_DXIL=$dir\\dxil.dll" >> "$GITHUB_ENV"
@@ -72,7 +75,7 @@ jobs:
           python .github/scripts/test-results.py .github/known-test-failures.txt test.log
       - name: Keep the test log
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v5
         with:
           name: test-log
           path: test.log
